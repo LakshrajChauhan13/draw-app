@@ -11,8 +11,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadio
 import { useToggleModeAccess } from "../hooks/useToggleAccessModeMutation";
 import { PrivateCanvasPage } from "./PrivateCanvasPage";
 import { ChevronDown } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { useRouter } from "next/navigation";
+import { AlertDialogNew } from "./AlertDialogNew";
 
 export type ShapeType = "rect" | "line" | "circle" | "triangle";
 type toolType = {
@@ -139,12 +139,14 @@ export function Canvas({ roomId, sendMessage, lastMessage, gotExistingShapes, ac
             className={`absolute ${isReadOnly ? 'cursor-default' : 'cursor-crosshair'}`}
         />
         <div className="absolute top-4 left-4 z-50 ">
-            <button 
-                className={'rounded-full bg-red-950/50 text-red-500 backdrop-blur-2xl hover:text-white hover:bg-red-500 text-sm px-3 py-1.5'}
-                onClick={ () => router.push('/dashboard') }
-            >
-                Leave
-            </button>
+            <AlertDialogNew 
+                Trigger={'Leave'}
+                Title="Leaving the room"
+                Description="Are you sure that you want to leave the room?"
+                TriggerButtonStyle={"rounded-full cursor-pointer bg-red-800/30 text-red-500 backdrop-blur-2xl hover:text-white hover:bg-red-500 text-sm px-3 py-1.5"}
+                ActionButtonVariant={"destructive"}
+                onClick={ () => router.push('/dashboard')}
+            />
         </div>
 
         <div className="absolute top-4 right-4 z-50 flex gap-2">

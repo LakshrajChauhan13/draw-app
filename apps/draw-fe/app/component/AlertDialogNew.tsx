@@ -17,7 +17,7 @@ export function AlertDialogNew({ onClick, Trigger, Title, Description, TriggerBu
   onClick: () => void;
   Trigger: string | React.ReactNode;
   TriggerButtonStyle?: string;
-  TriggerButtonVariant: variantType;
+  TriggerButtonVariant?: variantType ;
   ActionButtonVariant: variantType;
   Title: string;
   Description: string;
