@@ -1,159 +1,103 @@
-# Turborepo starter
+# Draw App
 
-This Turborepo starter is maintained by the Turborepo core team.
+Draw App is a collaborative canvas for explaining ideas visually. Create a room, invite others, and sketch together while the conversation is happening. It is designed to grow into a space where a presenter or teammate can demonstrate an idea live, others can follow along, and the resulting canvas can be shared as a learning resource.
 
-## Using this example
+The project is an early work in progress. The current app provides the foundations for accounts, canvas rooms, drawing, and real-time collaboration. More tools and guided learning features are planned; the roadmap below describes goals, not functionality that is already available.
 
-Run the following command:
+## What you can do today
 
-```sh
-npx create-turbo@latest
+- Create an account, sign in, and manage a personal dashboard of canvas rooms.
+- Create a canvas room and join an existing room by its ID.
+- Draw rectangles, circles, lines, and triangles on a room canvas.
+- See drawing updates from other connected participants in real time.
+- Load saved drawing data when opening a room.
+- Set a room's access mode to private, public view, or public edit.
+
+## Where the project is heading
+
+The goal is to make collaborative drawing useful for teaching, learning, and sharing ideas—not just a shared blank canvas. For example, a teacher could explain a system design by drawing it in a room. Students could watch the work unfold, choose to follow the teacher's view, and later revisit a shared session to review what was taught.
+
+Planned features include:
+
+- More shapes and drawing tools, plus the ability to move shapes and add text.
+- Live previews of participants' activity, including cursor movement and in-progress drawing.
+- Admin-controlled presentation and following modes, letting participants choose to follow a specific person in the room.
+- Shareable canvases or sessions that people elsewhere can view later for learning and reference.
+- AI features integrated into the canvas experience to support explaining, exploring, and learning from visual work. The specific AI capabilities are still to be designed.
+
+These plans may change as the project develops. They are not all implemented in the current version.
+
+## Project structure
+
+- `apps/draw-fe` — Next.js frontend for authentication, the dashboard, and drawing rooms.
+- `apps/http-server` — Express API for authentication, rooms, access modes, and saved canvas data.
+- `apps/ws-server` — WebSocket server for room connections and real-time drawing updates.
+- `apps/web` — Separate Next.js app currently using its starter page.
+- `packages/db` — Prisma client, PostgreSQL schema, and database migrations.
+- `packages/common` — Shared validation schemas and types.
+- `packages/backend-common` — Shared backend configuration.
+- `packages/ui` — Shared React UI components.
+- `packages/eslint-config` and `packages/typescript-config` — Shared lint and TypeScript configuration.
+
+## Getting started
+
+### Requirements
+
+- Node.js 18 or later
+- pnpm 9
+- A PostgreSQL database
+
+Install dependencies from the repository root:
+
+```bash
+pnpm install
 ```
 
-## What's inside?
+Create a root `.env` file. Prisma requires `DATABASE_URL` and `DIRECT_URL`; these are not currently included in `.env.example`.
 
-This Turborepo includes the following packages/apps:
+```dotenv
+DATABASE_URL=
+DIRECT_URL=
 
-### Apps and Packages
+JWT_SECRET_KEY=
+REFRESH_JWT_SECRET_KEY=
 
-- `docs`: a [Next.js](https://nextjs.org/) app
-- `web`: another [Next.js](https://nextjs.org/) app
-- `@repo/ui`: a stub React component library shared by both `web` and `docs` applications
-- `@repo/eslint-config`: `eslint` configurations (includes `eslint-config-next` and `eslint-config-prettier`)
-- `@repo/typescript-config`: `tsconfig.json`s used throughout the monorepo
-
-Each package/app is 100% [TypeScript](https://www.typescriptlang.org/).
-
-### Utilities
-
-This Turborepo has some additional tools already setup for you:
-
-- [TypeScript](https://www.typescriptlang.org/) for static type checking
-- [ESLint](https://eslint.org/) for code linting
-- [Prettier](https://prettier.io) for code formatting
-
-### Build
-
-To build all apps and packages, run the following command:
-
-With [global `turbo`](https://turborepo.dev/docs/getting-started/installation#global-installation) installed (recommended):
-
-```sh
-cd my-turborepo
-turbo build
+FRONTEND_URL=http://localhost:3002
+NEXT_PUBLIC_HTTP_BACKEND_URL=http://localhost:3000
+NEXT_PUBLIC_WS_BACKEND_URL=ws://localhost:8080
 ```
 
-Without global `turbo`, use your package manager:
+Fill in the database connection strings and use private, securely generated values for both JWT secrets. The app defaults to the local frontend and backend addresses shown above.
 
-```sh
-cd my-turborepo
-npx turbo build
-pnpm dlx turbo build
-pnpm exec turbo build
+Generate the Prisma client and apply the checked-in migrations:
+
+```bash
+pnpm --filter @repo/db exec prisma generate
+pnpm --filter @repo/db exec prisma migrate deploy
 ```
 
-You can build a specific package by using a [filter](https://turborepo.dev/docs/crafting-your-repository/running-tasks#using-filters):
+Start the workspace development tasks from the root:
 
-With [global `turbo`](https://turborepo.dev/docs/getting-started/installation#global-installation) installed:
-
-```sh
-turbo build --filter=docs
+```bash
+pnpm dev
 ```
 
-Without global `turbo`:
+The drawing frontend runs on port `3002`, the HTTP API on port `3000`, and the WebSocket server on port `8080`. Both backend services connect to PostgreSQL on startup.
 
-```sh
-npx turbo build --filter=docs
-pnpm exec turbo build --filter=docs
-pnpm exec turbo build --filter=docs
+To run just the drawing frontend:
+
+```bash
+pnpm --filter draw-fe dev
 ```
 
-### Develop
+## Workspace commands
 
-To develop all apps and packages, run the following command:
+- `pnpm dev` — Run development tasks through Turborepo.
+- `pnpm build` — Build configured workspace packages and apps.
+- `pnpm lint` — Run configured lint tasks.
+- `pnpm check-types` — Run configured TypeScript checks.
+- `pnpm format` — Format TypeScript and Markdown files with Prettier.
 
-With [global `turbo`](https://turborepo.dev/docs/getting-started/installation#global-installation) installed (recommended):
+## Tech stack
 
-```sh
-cd my-turborepo
-turbo dev
-```
-
-Without global `turbo`, use your package manager:
-
-```sh
-cd my-turborepo
-npx turbo dev
-pnpm exec turbo dev
-pnpm exec turbo dev
-```
-
-You can develop a specific package by using a [filter](https://turborepo.dev/docs/crafting-your-repository/running-tasks#using-filters):
-
-With [global `turbo`](https://turborepo.dev/docs/getting-started/installation#global-installation) installed:
-
-```sh
-turbo dev --filter=web
-```
-
-Without global `turbo`:
-
-```sh
-npx turbo dev --filter=web
-pnpm exec turbo dev --filter=web
-pnpm exec turbo dev --filter=web
-```
-
-### Remote Caching
-
-> [!TIP]
-> Vercel Remote Cache is free for all plans. Get started today at [vercel.com](https://vercel.com/signup?utm_source=remote-cache-sdk&utm_campaign=free_remote_cache).
-
-Turborepo can use a technique known as [Remote Caching](https://turborepo.dev/docs/core-concepts/remote-caching) to share cache artifacts across machines, enabling you to share build caches with your team and CI/CD pipelines.
-
-By default, Turborepo will cache locally. To enable Remote Caching you will need an account with Vercel. If you don't have an account you can [create one](https://vercel.com/signup?utm_source=turborepo-examples), then enter the following commands:
-
-With [global `turbo`](https://turborepo.dev/docs/getting-started/installation#global-installation) installed (recommended):
-
-```sh
-cd my-turborepo
-turbo login
-```
-
-Without global `turbo`, use your package manager:
-
-```sh
-cd my-turborepo
-npx turbo login
-pnpm exec turbo login
-pnpm exec turbo login
-```
-
-This will authenticate the Turborepo CLI with your [Vercel account](https://vercel.com/docs/concepts/personal-accounts/overview).
-
-Next, you can link your Turborepo to your Remote Cache by running the following command from the root of your Turborepo:
-
-With [global `turbo`](https://turborepo.dev/docs/getting-started/installation#global-installation) installed:
-
-```sh
-turbo link
-```
-
-Without global `turbo`:
-
-```sh
-npx turbo link
-pnpm exec turbo link
-pnpm exec turbo link
-```
-
-## Useful Links
-
-Learn more about the power of Turborepo:
-
-- [Tasks](https://turborepo.dev/docs/crafting-your-repository/running-tasks)
-- [Caching](https://turborepo.dev/docs/crafting-your-repository/caching)
-- [Remote Caching](https://turborepo.dev/docs/core-concepts/remote-caching)
-- [Filtering](https://turborepo.dev/docs/crafting-your-repository/running-tasks#using-filters)
-- [Configuration Options](https://turborepo.dev/docs/reference/configuration)
-- [CLI Usage](https://turborepo.dev/docs/reference/command-line-reference)
+The monorepo uses pnpm workspaces and Turborepo. The drawing frontend is built with Next.js, React, and TypeScript. The HTTP API uses Express, the real-time service uses WebSockets, and persisted users, rooms, and drawing messages use PostgreSQL through Prisma.
