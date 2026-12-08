@@ -13,7 +13,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/utils/cn";
-import { RoomSlugSchemaType } from "@repo/common/types";
+import { RoomSlugSchemaType, ROOM_LIMITS } from "@repo/common/types";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AxiosError } from "axios";
 import { PlusIcon } from "lucide-react";
@@ -55,8 +55,8 @@ const NewCanvasCard = () => {
   }
 
   // Derived validation states for UI feedback
-  const isSlugValid = slug.trim().length >= 8 && slug.trim().length <= 15;
-  const isDescValid = description.trim().length >= 10 && description.trim().length <= 100;
+  const isSlugValid = slug.trim().length >= ROOM_LIMITS.SLUG_MIN && slug.trim().length <= ROOM_LIMITS.SLUG_MAX;
+  const isDescValid = description.trim().length >= ROOM_LIMITS.DESC_MIN && description.trim().length <= ROOM_LIMITS.DESC_MAX;
 
   return (
     <>
@@ -132,7 +132,7 @@ const NewCanvasCard = () => {
               />
               <div className="flex justify-between items-center">
                 <p className="text-xs text-muted-foreground">
-                  10-100 characters only.
+                  15-100 characters only.
                 </p>
                 <span
                   className={cn(

@@ -1,5 +1,12 @@
 import { flattenError, z } from "zod";
 
+export const ROOM_LIMITS = {
+    SLUG_MIN: 8,
+    SLUG_MAX: 15,
+    DESC_MIN: 15,
+    DESC_MAX: 100
+} as const;
+
 export const safeSignUpSchema = z.object({
     username: z.string()
         .min(3, "username should be atleast 3 characters")
@@ -24,11 +31,11 @@ export const safeSignInSchema = z.object({
 
 export const roomSlugSchema = z.object({
     slug: z.string()
-        .min(8, "slug should be atleast 8 characters")
-        .max(15, "slug must be under 15 characters"),
+        .min(ROOM_LIMITS.SLUG_MIN, `slug should be atleast ${ROOM_LIMITS.SLUG_MIN} characters`)
+        .max(ROOM_LIMITS.SLUG_MAX, `slug must be under ${ROOM_LIMITS.SLUG_MAX} characters`),
     description: z.string()
-        .min(30, "description should be atleast 30 characters")
-        .max(100, "description must be under 100 characters")
+        .min(ROOM_LIMITS.DESC_MIN, `description should be atleast ${ROOM_LIMITS.DESC_MIN} characters`)
+        .max(ROOM_LIMITS.DESC_MAX, `description must be under ${ROOM_LIMITS.DESC_MAX} characters`)
 })
 
 export const updateAccessModeSchema = z.object({
