@@ -133,10 +133,56 @@ async function startWebSocketServer(){
                 
                 const res = await client.chat.create({
                     data: {
+                        shapeId: drawing.id,
                         message: JSON.stringify(drawing),
                         roomId: currentRoomId,
                     }
                 })
+            }
+        }
+
+        if (data.type === "update-shape") {
+            if (currentRoomId && rooms.has(currentRoomId)) {
+                const updatedShape = data.payload.shape;
+                const room = rooms.get(currentRoomId);
+
+                room?.users.forEach((clientSocket) => {
+                    if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                        clientSocket.send(JSON.stringify({
+                            type: "shape-updated",
+                            payload: { shape: updatedShape }
+                        }));
+                    }
+                });
+
+                if (updatedShape?.id) {
+                    await client.chat.updateMany({
+                        where: {
+                            shapeId: updatedShape.id,
+                            roomId: currentRoomId,
+                        },
+                        data: {
+                            message: JSON.stringify(updatedShape),
+                        }
+                    });
+                }
+            }
+        }
+
+        if (data.type === "shape-moving") {
+            if (currentRoomId && rooms.has(currentRoomId)) {
+                const movingShape = data.payload.shape;
+                const room = rooms.get(currentRoomId);
+
+                // Broadcast directly as "shape-updated" — NO database write here
+                room?.users.forEach((clientSocket) => {
+                    if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                        clientSocket.send(JSON.stringify({
+                            type: "shape-updated",
+                            payload: { shape: movingShape },
+                        }));
+                    }
+                });
             }
         }
 

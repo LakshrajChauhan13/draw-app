@@ -10,11 +10,11 @@ import { AccessMode } from "./RoomCanvas";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useToggleModeAccess } from "../hooks/useToggleAccessModeMutation";
 import { PrivateCanvasPage } from "./PrivateCanvasPage";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, MousePointer2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { AlertDialogNew } from "./AlertDialogNew";
 
-export type ShapeType = "rect" | "line" | "circle" | "triangle";
+export type ShapeType = "rect" | "line" | "circle" | "triangle" | "selection";
 type toolType = {
     name: ShapeType,
     icon: React.ReactNode
@@ -38,6 +38,9 @@ export function Canvas({ roomId, sendMessage, lastMessage, gotExistingShapes, ac
     
     const isReadOnly = !admin && localAccessMode === 'PUBLIC_VIEW'
     const tools: toolType[] = [{
+        name: 'selection',
+        icon: <MousePointer2 className="w-4 h-4" />
+    },{
         name: 'circle',
         icon: <CircleIcon />
     }, {
@@ -89,12 +92,23 @@ export function Canvas({ roomId, sendMessage, lastMessage, gotExistingShapes, ac
                 setLocalAccessMode(newMode)
                 console.log(newMode)
             }
+            
             if(!canvasRef.current) return;
             const ctx = canvasRef.current?.getContext("2d")!
             
             if(data.type === 'received' && data.payload.drawing){
                 gotExistingShapes.push(data.payload.drawing);
                 renderCanvas(ctx, canvasRef.current, gotExistingShapes, collaboratorPreviewRef.current);
+            }
+
+            if(data.type === 'shape-updated' && data.payload.shape) {
+                const updatedShape: Shapes = data.payload.shape;
+                const index = gotExistingShapes.findIndex((s) => s.id === updatedShape.id);
+
+                if (index !== -1) {
+                    gotExistingShapes[index] = updatedShape;
+                    renderCanvas(ctx, canvasRef.current, gotExistingShapes, collaboratorPreviewRef.current);
+                }
             }
 
             if(data.type === 'live-preview-update' && data.payload.previewShape){
@@ -136,7 +150,7 @@ export function Canvas({ roomId, sendMessage, lastMessage, gotExistingShapes, ac
             ref={canvasRef} 
             width={window.innerWidth} 
             height={window.innerHeight} 
-            className={`absolute ${isReadOnly ? 'cursor-default' : 'cursor-crosshair'}`}
+            className={`absolute ${isReadOnly || currentTool === 'selection' ? 'cursor-default' : 'cursor-crosshair'}`}
         />
         <div className="absolute top-4 left-4 z-50 ">
             <AlertDialogNew 
