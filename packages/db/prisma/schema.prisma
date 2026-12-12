@@ -53,6 +53,7 @@ model RoomMember{
 
 model Chat{
   id            Int         @id @default(autoincrement())
+  shapeId       String?      @unique
   message       String
   roomId        String
   room          Room        @relation(fields: [roomId], references: [id], onDelete: Cascade)
