@@ -2,6 +2,7 @@
 
 import {
     CanvasEngine,
+    CanvasTheme,
     DEFAULT_SHAPE_STYLE,
     Shapes,
     ShapeStyle,
@@ -16,6 +17,8 @@ import { AccessMode } from "./RoomCanvas";
 import {
     DropdownMenu,
     DropdownMenuContent,
+    DropdownMenuGroup,
+    DropdownMenuItem,
     DropdownMenuLabel,
     DropdownMenuRadioGroup,
     DropdownMenuRadioItem,
@@ -27,20 +30,34 @@ import { PrivateCanvasPage } from "./PrivateCanvasPage";
 import {
     ChevronDown,
     Diamond,
+    Download,
     Eraser,
+    FileJson,
+    Grid3X3,
     Hand,
+    Image as ImageIcon,
+    Menu,
     Minus,
+    Moon,
     MousePointer2,
     MoveRight,
     Pencil,
     Plus,
     Redo2,
+    Sun,
     Type,
     Undo2,
+    Upload,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { AlertDialogNew } from "./AlertDialogNew";
 import { PropertiesPanel } from "./PropertiesPanel";
+import {
+    exportToJSON,
+    exportToPNG,
+    exportToSVG,
+    parseImportedJSON,
+} from "@/utils/exportCanvas";
 
 export type ShapeType =
     | "hand"
@@ -82,12 +99,15 @@ export function Canvas({
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const engineRef = useRef<CanvasEngine | null>(null);
     const textInputRef = useRef<HTMLTextAreaElement | null>(null);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
 
     const [currentTool, setCurrentTool] = useState<ShapeType>("selection");
     const [zoom, setZoom] = useState<number>(1);
     const [localAccessMode, setLocalAccessMode] = useState<AccessMode>(accessMode);
+    const [theme, setTheme] = useState<CanvasTheme>("dark");
+    const [showGrid, setShowGrid] = useState<boolean>(false);
 
-    // Phase 3 UI state: properties panel + undo/redo
+    // Properties panel + undo/redo state
     const [activeStyle, setActiveStyle] = useState<ShapeStyle>(DEFAULT_SHAPE_STYLE);
     const [selectedShapes, setSelectedShapes] = useState<Shapes[]>([]);
     const [canUndo, setCanUndo] = useState<boolean>(false);
@@ -245,6 +265,19 @@ export function Canvas({
                 engine.deleteRemoteShape(data.payload.shapeId);
             }
 
+            if (data.type === "cursor-update" && data.payload) {
+                engine.updateRemoteCursor(
+                    data.payload.userId,
+                    data.payload.username,
+                    data.payload.x,
+                    data.payload.y
+                );
+            }
+
+            if (data.type === "cursor-leave" && data.payload?.userId) {
+                engine.removeRemoteCursor(data.payload.userId);
+            }
+
             if (data.type === "live-preview-update" && data.payload.previewShape) {
                 engine.setCollaboratorPreview(data.payload.previewShape);
             }
@@ -269,6 +302,57 @@ export function Canvas({
     const handleStyleChange = (patch: Partial<ShapeStyle>) => {
         setActiveStyle((prev) => ({ ...prev, ...patch }));
         engineRef.current?.updateStyle(patch);
+    };
+
+    const handleToggleTheme = () => {
+        const next: CanvasTheme = theme === "dark" ? "light" : "dark";
+        setTheme(next);
+        engineRef.current?.setTheme(next);
+    };
+
+    const handleToggleGrid = () => {
+        const next = !showGrid;
+        setShowGrid(next);
+        engineRef.current?.setShowGrid(next);
+    };
+
+    const handleExportPNG = () => {
+        const shapes = engineRef.current?.getShapes() ?? [];
+        if (!exportToPNG(shapes, theme, `canvas-${roomId.slice(0, 6)}.png`)) {
+            toast.error("Canvas is empty — nothing to export.");
+        }
+    };
+
+    const handleExportSVG = () => {
+        const shapes = engineRef.current?.getShapes() ?? [];
+        if (!exportToSVG(shapes, theme, `canvas-${roomId.slice(0, 6)}.svg`)) {
+            toast.error("Canvas is empty — nothing to export.");
+        }
+    };
+
+    const handleExportJSON = () => {
+        const shapes = engineRef.current?.getShapes() ?? [];
+        exportToJSON(shapes, `canvas-${roomId.slice(0, 6)}.drawapp.json`);
+        toast.success("Scene exported as JSON.");
+    };
+
+    const handleImportJSON = async (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+            const text = await file.text();
+            const shapes = parseImportedJSON(text);
+            if (shapes.length === 0) {
+                toast.error("No valid shapes found in file.");
+            } else {
+                engineRef.current?.importShapes(shapes);
+                toast.success(`Imported ${shapes.length} shape(s).`);
+            }
+        } catch {
+            toast.error("Invalid JSON file.");
+        } finally {
+            e.target.value = "";
+        }
     };
 
     const handleCommitText = (returnToSelection: boolean = false) => {
@@ -376,12 +460,14 @@ export function Canvas({
                         color: textEdit.color,
                         fontFamily: "ui-sans-serif, system-ui, -apple-system, sans-serif",
                     }}
-                    className="z-50 bg-transparent border-0 outline-none ring-0 shadow-none focus:outline-none focus:ring-0 resize-none overflow-hidden min-w-[2ch] p-0 m-0 whitespace-pre caret-white"
+                    className={`z-50 bg-transparent border-0 outline-none ring-0 shadow-none focus:outline-none focus:ring-0 resize-none overflow-hidden min-w-[2ch] p-0 m-0 whitespace-pre ${
+                        theme === "dark" ? "caret-white" : "caret-neutral-900"
+                    }`}
                     cols={Math.max(2, ...lines.map((l) => l.length + 1))}
                 />
             )}
 
-            {/* Left Properties Panel (Desktop sidebar / Mobile toggle drawer) */}
+            {/* Left Properties Panel */}
             <PropertiesPanel
                 activeStyle={activeStyle}
                 selectedShapes={selectedShapes}
@@ -395,8 +481,69 @@ export function Canvas({
                 onDelete={() => engineRef.current?.deleteSelected()}
             />
 
-            {/* Top-left Leave button */}
-            <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-50">
+            {/* Top-left Menu Dropdown + Leave button */}
+            <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-50 flex items-center gap-2">
+                <DropdownMenu>
+                    <DropdownMenuTrigger
+                        className="h-8 w-8 sm:h-9 sm:w-9 rounded-lg bg-neutral-900/95 backdrop-blur-md border border-neutral-800 text-neutral-200 hover:bg-neutral-800 flex items-center justify-center shadow-md cursor-pointer transition-colors"
+                        title="Canvas Menu"
+                    >
+                        <Menu className="w-4 h-4" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start" className="w-52 font-mono text-xs">
+                        <DropdownMenuGroup>
+                            <DropdownMenuLabel className="text-[11px] text-muted-foreground">
+                                Export & Import
+                            </DropdownMenuLabel>
+                            <DropdownMenuItem onClick={handleExportPNG} className="cursor-pointer gap-2">
+                                <ImageIcon className="w-3.5 h-3.5" />
+                                Export as PNG
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={handleExportSVG} className="cursor-pointer gap-2">
+                                <Download className="w-3.5 h-3.5" />
+                                Export as SVG
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={handleExportJSON} className="cursor-pointer gap-2">
+                                <FileJson className="w-3.5 h-3.5" />
+                                Save Scene (.json)
+                            </DropdownMenuItem>
+                            {!isReadOnly && (
+                                <DropdownMenuItem
+                                    onClick={() => fileInputRef.current?.click()}
+                                    className="cursor-pointer gap-2"
+                                >
+                                    <Upload className="w-3.5 h-3.5" />
+                                    Import Scene (.json)
+                                </DropdownMenuItem>
+                            )}
+                            <DropdownMenuSeparator />
+                            <DropdownMenuLabel className="text-[11px] text-muted-foreground">
+                                View
+                            </DropdownMenuLabel>
+                            <DropdownMenuItem onClick={handleToggleGrid} className="cursor-pointer gap-2">
+                                <Grid3X3 className="w-3.5 h-3.5" />
+                                {showGrid ? "Hide Grid" : "Show Grid"}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={handleToggleTheme} className="cursor-pointer gap-2">
+                                {theme === "dark" ? (
+                                    <Sun className="w-3.5 h-3.5" />
+                                ) : (
+                                    <Moon className="w-3.5 h-3.5" />
+                                )}
+                                {theme === "dark" ? "Light Canvas" : "Dark Canvas"}
+                            </DropdownMenuItem>
+                        </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                </DropdownMenu>
+
+                <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleImportJSON}
+                    className="hidden"
+                />
+
                 <AlertDialogNew
                     Trigger={"Leave"}
                     Title="Leaving the room"

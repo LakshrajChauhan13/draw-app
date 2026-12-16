@@ -14,9 +14,18 @@ import { SendMessage } from "react-use-websocket";
 
 export type StrokeStyle = "solid" | "dashed" | "dotted";
 export type FillStyle = "solid" | "translucent";
+export type CanvasTheme = "dark" | "light";
 export type Point = { x: number; y: number };
 
 type EraserTrailPoint = { x: number; y: number; time: number };
+
+interface RemoteCursor {
+    userId: string;
+    username: string;
+    x: number;
+    y: number;
+    color: string;
+}
 
 export interface ShapeStyle {
     strokeColor: string;
@@ -132,6 +141,7 @@ type HistoryEntry =
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 5;
 const MOVE_THROTTLE_MS = 30;
+const CURSOR_THROTTLE_MS = 40;
 const MAX_HISTORY = 50;
 const DEFAULT_FONT_SIZE = 20;
 const MIN_FONT_SIZE = 10;
@@ -139,6 +149,37 @@ const MAX_FONT_SIZE = 200;
 const FONT_STEP = 2;
 const ERASER_TRAIL_LIFETIME_MS = 180;
 const FONT_FAMILY = "ui-sans-serif, system-ui, -apple-system, sans-serif";
+
+const CURSOR_COLORS = [
+    "#ef4444",
+    "#f97316",
+    "#eab308",
+    "#22c55e",
+    "#06b6d4",
+    "#3b82f6",
+    "#a855f7",
+    "#ec4899",
+];
+
+function getColorForUser(userId: string): string {
+    let hash = 0;
+    for (let i = 0; i < userId.length; i++) {
+        hash = (hash * 31 + userId.charCodeAt(i)) | 0;
+    }
+    return CURSOR_COLORS[Math.abs(hash) % CURSOR_COLORS.length];
+}
+
+function resolveThemeColor(color: string | undefined, theme: CanvasTheme): string {
+    const base = color ?? "#ffffff";
+    const lower = base.toLowerCase();
+    if (theme === "light" && (lower === "#ffffff" || lower === "#fff")) {
+        return "#111827";
+    }
+    if (theme === "dark" && (lower === "#000000" || lower === "#000" || lower === "#111827")) {
+        return "#ffffff";
+    }
+    return base;
+}
 
 export class CanvasEngine {
     private canvas: HTMLCanvasElement;
@@ -159,11 +200,15 @@ export class CanvasEngine {
     private redoStack: HistoryEntry[] = [];
     private clipboard: Shapes[] = [];
 
-    // Viewport & HiDPI state
+    // Viewport, theme, grid, live cursors & HiDPI state
     private viewport: Viewport = { offsetX: 0, offsetY: 0, scale: 1 };
     private dpr = 1;
+    private theme: CanvasTheme = "dark";
+    private showGrid = false;
+    private remoteCursors: Map<string, RemoteCursor> = new Map();
+    private lastCursorEmit = 0;
 
-    // Live cursor world position (used for Ctrl+V paste-at-cursor & live Shift/Alt updates)
+    // Live cursor world position
     private cursorWorldX = 0;
     private cursorWorldY = 0;
 
@@ -261,6 +306,50 @@ export class CanvasEngine {
             this.render();
         }
         this.updateCursor();
+    }
+
+    public setTheme(theme: CanvasTheme) {
+        this.theme = theme;
+        this.render();
+    }
+
+    public setShowGrid(show: boolean) {
+        this.showGrid = show;
+        this.render();
+    }
+
+    public getShapes(): Shapes[] {
+        return this.shapes.map((s) => structuredClone(s));
+    }
+
+    public importShapes(imported: Shapes[]) {
+        if (this.isReadOnly || imported.length === 0) return;
+        this.shapes.push(...imported);
+        this.selectedIds = new Set(imported.map((s) => s.id));
+        this.pushHistory({ type: "add", shapes: imported.map((s) => structuredClone(s)) });
+        for (const shape of imported) {
+            this.sendMessage(JSON.stringify({ type: "draw", payload: { shape } }));
+        }
+        this.switchToSelectionTool();
+        this.notifySelectionChange();
+        this.render();
+    }
+
+    public updateRemoteCursor(userId: string, username: string, x: number, y: number) {
+        this.remoteCursors.set(userId, {
+            userId,
+            username,
+            x,
+            y,
+            color: getColorForUser(userId),
+        });
+        this.render();
+    }
+
+    public removeRemoteCursor(userId: string) {
+        if (this.remoteCursors.delete(userId)) {
+            this.render();
+        }
     }
 
     public updateStyle(patch: Partial<ShapeStyle>) {
@@ -384,7 +473,6 @@ export class CanvasEngine {
         this.render();
     }
 
-    // Ctrl+D: duplicates right around the selected shape(s) (+20, +20 offset)
     public duplicateSelected() {
         if (this.isReadOnly) return;
         const selected = this.getSelectedShapes();
@@ -780,7 +868,6 @@ export class CanvasEngine {
             return;
         }
 
-        // Live preview update when pressing Shift or Alt mid-draw (just like Excalidraw)
         if ((e.key === "Shift" || e.key === "Alt") && this.action === "drawing") {
             if (e.key === "Alt") e.preventDefault();
             this.refreshDrawingPreviewWithModifiers(e.shiftKey, e.altKey);
@@ -825,7 +912,6 @@ export class CanvasEngine {
                 this.clipboard = this.getSelectedShapes().map((s) => structuredClone(s));
                 return;
             }
-            // Ctrl+V: pastes centered at the current mouse cursor position
             if (lower === "v" && this.clipboard.length > 0) {
                 e.preventDefault();
                 const bounds = getCombinedBounds(this.clipboard);
@@ -876,7 +962,6 @@ export class CanvasEngine {
             }
         }
 
-        // Ctrl/Cmd + Shift + '+' or '-' scales font size of selected text shape(s)
         if (mod && e.shiftKey && !this.isReadOnly && this.selectedIds.size > 0) {
             const isIncrease =
                 e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd";
@@ -921,7 +1006,6 @@ export class CanvasEngine {
             }
         }
 
-        // Arrow keys nudge selected shape(s)
         if (
             !this.isReadOnly &&
             this.selectedIds.size > 0 &&
@@ -963,7 +1047,6 @@ export class CanvasEngine {
             return;
         }
 
-        // Live preview update when releasing Shift or Alt mid-draw
         if ((e.key === "Shift" || e.key === "Alt") && this.action === "drawing") {
             this.refreshDrawingPreviewWithModifiers(e.shiftKey, e.altKey);
         }
@@ -989,7 +1072,7 @@ export class CanvasEngine {
                 screenY: screen.y,
                 initialText: hit.text,
                 fontSize: hit.fontSize ?? DEFAULT_FONT_SIZE,
-                color: hit.strokeColor ?? this.activeStyle.strokeColor,
+                color: resolveThemeColor(hit.strokeColor ?? this.activeStyle.strokeColor, this.theme),
             });
             return;
         }
@@ -1005,7 +1088,7 @@ export class CanvasEngine {
             screenY: screen.y,
             initialText: "",
             fontSize: DEFAULT_FONT_SIZE,
-            color: this.activeStyle.strokeColor,
+            color: resolveThemeColor(this.activeStyle.strokeColor, this.theme),
         });
     };
 
@@ -1046,7 +1129,7 @@ export class CanvasEngine {
                 screenY: screen.y,
                 initialText: "",
                 fontSize: DEFAULT_FONT_SIZE,
-                color: this.activeStyle.strokeColor,
+                color: resolveThemeColor(this.activeStyle.strokeColor, this.theme),
             });
             return;
         }
@@ -1134,6 +1217,18 @@ export class CanvasEngine {
         const world = this.screenToWorld(e.clientX, e.clientY);
         this.cursorWorldX = world.x;
         this.cursorWorldY = world.y;
+
+        // Broadcast live cursor position to collaborators (throttled)
+        const now = Date.now();
+        if (now - this.lastCursorEmit >= CURSOR_THROTTLE_MS) {
+            this.lastCursorEmit = now;
+            this.sendMessage(
+                JSON.stringify({
+                    type: "cursor-move",
+                    payload: { x: world.x, y: world.y },
+                })
+            );
+        }
 
         if (this.clicked && this.action === "panning") {
             const dx = e.clientX - this.lastClientX;
@@ -1321,7 +1416,7 @@ export class CanvasEngine {
         this.sendMessage(JSON.stringify({ type: "draw", payload: { shape } }));
     };
 
-    // --- MODIFIER MATH (Excalidraw Shift / Alt / Alt+Shift) ---
+    // --- MODIFIER MATH ---
 
     private computeDrawEndpoints(
         rawEndX: number,
@@ -1332,11 +1427,10 @@ export class CanvasEngine {
         let dx = rawEndX - this.startX;
         let dy = rawEndY - this.startY;
 
-        // Shift: lock 1:1 aspect ratio for shapes, or snap 15° angles for line/arrow
         if (shiftKey) {
             if (this.tool === "line" || this.tool === "arrow") {
                 const len = Math.hypot(dx, dy);
-                const step = Math.PI / 12; // 15 degrees
+                const step = Math.PI / 12;
                 const snappedAngle = Math.round(Math.atan2(dy, dx) / step) * step;
                 dx = len * Math.cos(snappedAngle);
                 dy = len * Math.sin(snappedAngle);
@@ -1347,7 +1441,6 @@ export class CanvasEngine {
             }
         }
 
-        // Alt: treat (startX, startY) as the center and expand symmetrically
         if (altKey) {
             return {
                 x1: this.startX - dx,
@@ -1530,17 +1623,40 @@ export class CanvasEngine {
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-        ctx.fillStyle = "#000000";
+        ctx.fillStyle = this.theme === "dark" ? "#000000" : "#f8fafc";
         ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
 
         ctx.setTransform(scale * dpr, 0, 0, scale * dpr, offsetX * dpr, offsetY * dpr);
 
+        // Infinite zoom-aware dot grid
+        if (this.showGrid && scale >= 0.3) {
+            const gridSize = 24;
+            const worldLeft = -offsetX / scale;
+            const worldTop = -offsetY / scale;
+            const worldRight = worldLeft + window.innerWidth / scale;
+            const worldBottom = worldTop + window.innerHeight / scale;
+
+            const startX = Math.floor(worldLeft / gridSize) * gridSize;
+            const startY = Math.floor(worldTop / gridSize) * gridSize;
+            const dotSize = 1.5 / scale;
+
+            ctx.fillStyle =
+                this.theme === "dark" ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.16)";
+            for (let gx = startX; gx <= worldRight; gx += gridSize) {
+                for (let gy = startY; gy <= worldBottom; gy += gridSize) {
+                    ctx.fillRect(gx - dotSize / 2, gy - dotSize / 2, dotSize, dotSize);
+                }
+            }
+        }
+
+        // Committed shapes
         for (const shape of this.shapes) {
             if (shape.id === this.editingTextId) continue;
             const isMarkedForErase = this.erasingIds.has(shape.id);
-            drawShape(ctx, shape, isMarkedForErase);
+            drawShape(ctx, shape, isMarkedForErase, this.theme);
         }
 
+        // Selection box
         const selected = this.getSelectedShapes().filter((s) => s.id !== this.editingTextId);
         if (selected.length > 0) {
             const padding = SELECTION_PADDING / scale;
@@ -1599,6 +1715,7 @@ export class CanvasEngine {
             ctx.restore();
         }
 
+        // Marquee drag box
         if (this.marqueeBox) {
             ctx.save();
             const { minX, maxX, minY, maxY } = this.marqueeBox;
@@ -1610,20 +1727,22 @@ export class CanvasEngine {
             ctx.restore();
         }
 
+        // Live preview
         const preview = this.localPreview || this.collaboratorPreview;
         if (preview) {
             if (preview.type === "freedraw") {
-                drawShape(ctx, preview, false);
+                drawShape(ctx, preview, false, this.theme);
             } else {
                 ctx.save();
                 ctx.strokeStyle = "rgba(59, 130, 246, 0.85)";
                 ctx.lineWidth = 1.5 / scale;
                 ctx.setLineDash([6 / scale, 6 / scale]);
-                drawShapeGeometry(ctx, preview, false, 1, 1);
+                drawShapeGeometry(ctx, preview, false, 1, 1, "rgba(59, 130, 246, 0.85)");
                 ctx.restore();
             }
         }
 
+        // Eraser trail
         if (this.eraserTrail.length > 1) {
             const now = performance.now();
             ctx.save();
@@ -1641,10 +1760,45 @@ export class CanvasEngine {
                 ctx.beginPath();
                 ctx.moveTo(p0.x, p0.y);
                 ctx.lineTo(p1.x, p1.y);
-                ctx.strokeStyle = `rgba(200, 200, 210, ${(life * 0.45).toFixed(3)})`;
+                ctx.strokeStyle =
+                    this.theme === "dark"
+                        ? `rgba(200, 200, 210, ${(life * 0.45).toFixed(3)})`
+                        : `rgba(100, 116, 139, ${(life * 0.45).toFixed(3)})`;
                 ctx.lineWidth = (2 + progress * 10) / scale;
                 ctx.stroke();
             }
+            ctx.restore();
+        }
+
+        // Live collaborator cursors
+        for (const cursor of this.remoteCursors.values()) {
+            ctx.save();
+            ctx.translate(cursor.x, cursor.y);
+            ctx.scale(1 / scale, 1 / scale);
+
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.lineTo(0, 16);
+            ctx.lineTo(4.5, 12.5);
+            ctx.lineTo(11, 12.5);
+            ctx.closePath();
+            ctx.fillStyle = cursor.color;
+            ctx.fill();
+            ctx.strokeStyle = this.theme === "dark" ? "#000000" : "#ffffff";
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+
+            ctx.font = `500 11px ${FONT_FAMILY}`;
+            const labelW = ctx.measureText(cursor.username).width + 12;
+            const labelH = 20;
+            ctx.fillStyle = cursor.color;
+            ctx.beginPath();
+            ctx.roundRect(10, 14, labelW, labelH, 6);
+            ctx.fill();
+
+            ctx.fillStyle = "#ffffff";
+            ctx.textBaseline = "middle";
+            ctx.fillText(cursor.username, 16, 24);
             ctx.restore();
         }
 
@@ -1652,15 +1806,22 @@ export class CanvasEngine {
     }
 }
 
-// --- RENDERING & GEOMETRY HELPERS ---
+// --- EXPORTED RENDERING & GEOMETRY HELPERS ---
 
-function drawShape(ctx: CanvasRenderingContext2D, shape: Shapes, isMarkedForErase: boolean) {
+export function drawShape(
+    ctx: CanvasRenderingContext2D,
+    shape: Shapes,
+    isMarkedForErase: boolean,
+    theme: CanvasTheme = "dark"
+) {
     ctx.save();
     const baseAlpha = isMarkedForErase ? 0.25 : (shape.opacity ?? 1);
     const fillAlpha = shape.fillStyle === "translucent" ? baseAlpha * 0.3 : baseAlpha;
 
+    const strokeColor = resolveThemeColor(shape.strokeColor, theme);
+
     ctx.globalAlpha = baseAlpha;
-    ctx.strokeStyle = shape.strokeColor ?? "#ffffff";
+    ctx.strokeStyle = strokeColor;
     ctx.lineWidth = shape.strokeWidth ?? 1.5;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -1675,10 +1836,10 @@ function drawShape(ctx: CanvasRenderingContext2D, shape: Shapes, isMarkedForEras
 
     const hasFill = Boolean(shape.backgroundColor && shape.backgroundColor !== "transparent");
     if (hasFill) {
-        ctx.fillStyle = shape.backgroundColor!;
+        ctx.fillStyle = resolveThemeColor(shape.backgroundColor, theme);
     }
 
-    drawShapeGeometry(ctx, shape, hasFill, baseAlpha, fillAlpha);
+    drawShapeGeometry(ctx, shape, hasFill, baseAlpha, fillAlpha, strokeColor);
     ctx.restore();
 }
 
@@ -1687,7 +1848,8 @@ function drawShapeGeometry(
     shape: Shapes,
     hasFill: boolean,
     baseAlpha: number,
-    fillAlpha: number
+    fillAlpha: number,
+    resolvedStroke: string
 ) {
     switch (shape.type) {
         case "rect": {
@@ -1779,7 +1941,16 @@ function drawShapeGeometry(
             break;
         }
         case "triangle": {
-            drawTrianglePath(ctx, shape.startX, shape.startY, shape.endX, shape.endY, hasFill, baseAlpha, fillAlpha);
+            drawTrianglePath(
+                ctx,
+                shape.startX,
+                shape.startY,
+                shape.endX,
+                shape.endY,
+                hasFill,
+                baseAlpha,
+                fillAlpha
+            );
             break;
         }
         case "freedraw": {
@@ -1808,7 +1979,7 @@ function drawShapeGeometry(
             const lineHeight = fontSize * 1.25;
             ctx.font = `${fontSize}px ${FONT_FAMILY}`;
             ctx.textBaseline = "top";
-            ctx.fillStyle = shape.strokeColor ?? "#ffffff";
+            ctx.fillStyle = resolvedStroke;
 
             const lines = shape.text.split("\n");
             lines.forEach((line, idx) => {

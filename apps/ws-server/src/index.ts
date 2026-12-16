@@ -265,6 +265,26 @@ async function startWebSocketServer(){
                     })
                 }
             }
+
+            if(data.type === "cursor-move"){
+                if(currentRoomId && rooms.has(currentRoomId)){
+                    const room = rooms.get(currentRoomId);
+                    room?.users.forEach((clientSocket) => {
+                        if(clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN ){
+                            clientSocket.send(
+                                JSON.stringify({
+                                    type: "cursor-update",
+                                    payload: {
+                                        userId,
+                                        username: cachedUsername || "Guest"
+                                    } 
+                                })
+                            )
+                        }
+                    })
+                }
+            }
+            
         }
         catch(err){
             console.error('error occurred --------->', err );
@@ -290,6 +310,10 @@ async function startWebSocketServer(){
                     clientSocket.send(JSON.stringify({
                         type: "system",
                         message: `${cachedUsername} has left the room`
+                    }))
+                    clientSocket.send(JSON.stringify({
+                        type: "cursor-leave",
+                        payload: { userId }
                     }))
                 }
             })
