@@ -186,6 +186,35 @@ async function startWebSocketServer(){
             }
         }
 
+        if (data.type === "delete-shape") {
+            if (currentRoomId && rooms.has(currentRoomId)) {
+                const shapeId = data.payload.shapeId;
+                const room = rooms.get(currentRoomId);
+
+                // 1. Broadcast deletion immediately
+                room?.users.forEach((clientSocket) => {
+                    if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                        clientSocket.send(
+                            JSON.stringify({
+                                type: "shape-deleted",
+                                payload: { shapeId },
+                            })
+                        );
+                    }
+                });
+
+                // 2. Remove from Neon DB
+                if (shapeId) {
+                    await client.chat.deleteMany({
+                        where: {
+                            shapeId,
+                            roomId: currentRoomId,
+                        },
+                    });
+                }
+            }
+        }
+
         if(data.type === 'draw-preview'){
             if(currentRoomId && rooms.has(currentRoomId)) {
                 const previewShape = data.payload.previewShape;
