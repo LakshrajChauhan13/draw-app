@@ -1,5 +1,5 @@
 import { WebSocket, WebSocketServer } from "ws";
-import jwt, { JwtPayload } from "jsonwebtoken";
+import jwt, { JsonWebTokenError, JwtPayload } from "jsonwebtoken";
 import { JWT_SECRET_KEY } from "@repo/backend-common/config";
 import { client } from '@repo/db/client'
 
@@ -53,8 +53,9 @@ async function startWebSocketServer(){
     wss.on('connection', async (socket: WebSocket, request) => {
     const url = request.url;
     const queryParams = new URLSearchParams(url?.split('?')[1]);
-    const token = queryParams.get('token');
+    const rawToken = queryParams.get('token');
 
+    const token = rawToken && rawToken !== "null" && rawToken !== "undefined" ? rawToken : null;
     const validUserId = token ? authenticateUser(token) : null;
     const userId = validUserId || `guest_${Math.random().toString(36).substring(2, 9)}`
     const isGuest = !validUserId ;
@@ -70,199 +71,212 @@ async function startWebSocketServer(){
     let roomAdminId: string;
     
     socket.on('message', async (message) => {
-        const data = JSON.parse(message.toString());
+        
+        try{
+            const data = JSON.parse(message.toString());
 
-        if(data.type === 'join'){
-            const roomId = data.payload.roomId ;
-            const roomIdExistsInDB = await client.room.findUnique({
-                where: {
-                    id: roomId
+            if(data.type === 'join'){
+                const roomId = data.payload.roomId ;
+                const roomIdExistsInDB = await client.room.findUnique({
+                    where: {
+                        id: roomId
+                    }
+                })
+                if(!roomIdExistsInDB){
+                    socket.send(JSON.stringify({
+                        type: "error",
+                        message: "Room not found!"
+                    }))
+                    return
+                }          
+
+                roomAdminId = roomIdExistsInDB.adminId;
+                
+                if(!rooms.has(roomId)){
+                    rooms.set(roomId, { users: new Set(), userId: new Set(), clock: undefined})
                 }
-            })
-            if(!roomIdExistsInDB){
-                socket.send(JSON.stringify({
-                    type: "error",
-                    message: "Room not found!"
-                }))
-                return
-            }          
 
-            roomAdminId = roomIdExistsInDB.adminId;
-            
-            if(!rooms.has(roomId)){
-                rooms.set(roomId, { users: new Set(), userId: new Set(), clock: undefined})
+                if(!cachedUsername){
+                    if(!isGuest){
+                        const userData = await client.user.findFirst({
+                            where: {
+                                id: userId
+                            },
+                            select: {
+                                username: true,
+                                id: true
+                            }
+                        })
+                        cachedUsername = userData?.username || 'Authenticated User'
+                    }else{
+                    cachedUsername = `Guest (${userId.slice(-4)})`;   
+                    }
+                }
+
+                await handleJoin(socket, roomId, userId, cachedUsername);
+                currentRoomId = roomId;
             }
 
-            if(!cachedUsername){
-                if(!isGuest){
-                    const userData = await client.user.findFirst({
-                        where: {
-                            id: userId
-                        },
-                        select: {
-                            username: true,
-                            id: true
+            if(data.type === 'draw'){
+                if(currentRoomId && rooms.has(currentRoomId)){
+                    const drawing = data.payload.shape;
+                    const room = rooms.get(currentRoomId);
+                    console.log(drawing);
+
+                    room?.users.forEach((clientSocket) => {
+                        if(clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN){
+                            clientSocket.send(JSON.stringify({
+                                type: "received",
+                                payload: {
+                                    drawing: drawing
+                                }
+                            }))
                         }
                     })
-                    cachedUsername = userData?.username || 'Authenticated User'
-                }else{
-                 cachedUsername = `Guest (${userId.slice(-4)})`;   
+                    
+                    const res = await client.chat.create({
+                        data: {
+                            shapeId: drawing.id,
+                            message: JSON.stringify(drawing),
+                            roomId: currentRoomId,
+                        }
+                    })
                 }
             }
 
-            await handleJoin(socket, roomId, userId, cachedUsername);
-            currentRoomId = roomId;
-        }
+            if (data.type === "update-shape") {
+                if (currentRoomId && rooms.has(currentRoomId)) {
+                    const updatedShape = data.payload.shape;
+                    const room = rooms.get(currentRoomId);
 
-        if(data.type === 'draw'){
-            if(currentRoomId && rooms.has(currentRoomId)){
-                const drawing = data.payload.shape;
-                const room = rooms.get(currentRoomId);
-                console.log(drawing);
+                    room?.users.forEach((clientSocket) => {
+                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                            clientSocket.send(JSON.stringify({
+                                type: "shape-updated",
+                                payload: { shape: updatedShape }
+                            }));
+                        }
+                    });
 
-                room?.users.forEach((clientSocket) => {
-                    if(clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN){
-                        clientSocket.send(JSON.stringify({
-                            type: "received",
-                            payload: {
-                                drawing: drawing
+                    if (updatedShape?.id) {
+                        await client.chat.updateMany({
+                            where: {
+                                shapeId: updatedShape.id,
+                                roomId: currentRoomId,
+                            },
+                            data: {
+                                message: JSON.stringify(updatedShape),
                             }
-                        }))
+                        });
                     }
-                })
-                
-                const res = await client.chat.create({
-                    data: {
-                        shapeId: drawing.id,
-                        message: JSON.stringify(drawing),
-                        roomId: currentRoomId,
-                    }
-                })
+                }
             }
-        }
 
-        if (data.type === "update-shape") {
-            if (currentRoomId && rooms.has(currentRoomId)) {
-                const updatedShape = data.payload.shape;
-                const room = rooms.get(currentRoomId);
+            if (data.type === "shape-moving") {
+                if (currentRoomId && rooms.has(currentRoomId)) {
+                    const movingShape = data.payload.shape;
+                    const room = rooms.get(currentRoomId);
 
-                room?.users.forEach((clientSocket) => {
-                    if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                        clientSocket.send(JSON.stringify({
-                            type: "shape-updated",
-                            payload: { shape: updatedShape }
-                        }));
-                    }
-                });
-
-                if (updatedShape?.id) {
-                    await client.chat.updateMany({
-                        where: {
-                            shapeId: updatedShape.id,
-                            roomId: currentRoomId,
-                        },
-                        data: {
-                            message: JSON.stringify(updatedShape),
+                    // Broadcast directly as "shape-updated" — NO database write here
+                    room?.users.forEach((clientSocket) => {
+                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                            clientSocket.send(JSON.stringify({
+                                type: "shape-updated",
+                                payload: { shape: movingShape },
+                            }));
                         }
                     });
                 }
             }
-        }
 
-        if (data.type === "shape-moving") {
-            if (currentRoomId && rooms.has(currentRoomId)) {
-                const movingShape = data.payload.shape;
-                const room = rooms.get(currentRoomId);
+            if (data.type === "delete-shape") {
+                if (currentRoomId && rooms.has(currentRoomId)) {
+                    const shapeId = data.payload.shapeId;
+                    const room = rooms.get(currentRoomId);
 
-                // Broadcast directly as "shape-updated" — NO database write here
-                room?.users.forEach((clientSocket) => {
-                    if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                        clientSocket.send(JSON.stringify({
-                            type: "shape-updated",
-                            payload: { shape: movingShape },
-                        }));
+                    // 1. Broadcast deletion immediately
+                    room?.users.forEach((clientSocket) => {
+                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                            clientSocket.send(
+                                JSON.stringify({
+                                    type: "shape-deleted",
+                                    payload: { shapeId },
+                                })
+                            );
+                        }
+                    });
+
+                    // 2. Remove from Neon DB
+                    if (shapeId) {
+                        await client.chat.deleteMany({
+                            where: {
+                                shapeId,
+                                roomId: currentRoomId,
+                            },
+                        });
                     }
-                });
+                }
             }
-        }
 
-        if (data.type === "delete-shape") {
-            if (currentRoomId && rooms.has(currentRoomId)) {
-                const shapeId = data.payload.shapeId;
-                const room = rooms.get(currentRoomId);
+            if(data.type === 'draw-preview'){
+                if(currentRoomId && rooms.has(currentRoomId)) {
+                    const previewShape = data.payload.previewShape;
+                    const room = rooms.get(currentRoomId);
 
-                // 1. Broadcast deletion immediately
-                room?.users.forEach((clientSocket) => {
-                    if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                        clientSocket.send(
-                            JSON.stringify({
-                                type: "shape-deleted",
-                                payload: { shapeId },
-                            })
-                        );
-                    }
-                });
-
-                // 2. Remove from Neon DB
-                if (shapeId) {
-                    await client.chat.deleteMany({
-                        where: {
-                            shapeId,
-                            roomId: currentRoomId,
-                        },
+                    room?.users.forEach((clientSocket) => {
+                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                            clientSocket.send(JSON.stringify({
+                                type: "live-preview-update",
+                                payload: { previewShape: previewShape }
+                            }));
+                        }
                     });
                 }
             }
-        }
 
-        if(data.type === 'draw-preview'){
-            if(currentRoomId && rooms.has(currentRoomId)) {
-                const previewShape = data.payload.previewShape;
-                const room = rooms.get(currentRoomId);
+            if(data.type === 'clear-preview'){
+                if(currentRoomId && rooms.has(currentRoomId)) {
+                    const room = rooms.get(currentRoomId);
 
-                room?.users.forEach((clientSocket) => {
-                    if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                        clientSocket.send(JSON.stringify({
-                            type: "live-preview-update",
-                            payload: { previewShape: previewShape }
-                        }));
-                    }
-                });
+                    room?.users.forEach((clientSocket) => {
+                        if(clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
+                            clientSocket.send(JSON.stringify({
+                                type: "clear-live-preview"
+                            }));
+                        }
+                    });
+                }
+            }
+
+            if(data.type === 'access-mode-update'){
+                if(currentRoomId && rooms.has(currentRoomId)){
+                    const newMode = data.payload.accessMode;
+                    const room = rooms.get(currentRoomId);
+                    console.log(newMode)
+                    room?.users.forEach((clienSocket) => {
+                        if(clienSocket !== socket && clienSocket.readyState === WebSocket.OPEN){
+                            clienSocket.send(JSON.stringify({
+                                type: "access-mode-update",
+                                payload: {
+                                    accessMode: newMode
+                                }
+                            }))
+                        }
+                    })
+                }
             }
         }
-
-        if(data.type === 'clear-preview'){
-            if(currentRoomId && rooms.has(currentRoomId)) {
-                const room = rooms.get(currentRoomId);
-
-                room?.users.forEach((clientSocket) => {
-                    if(clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                        clientSocket.send(JSON.stringify({
-                            type: "clear-live-preview"
-                        }));
-                    }
-                });
+        catch(err){
+            console.error('error occurred --------->', err );
+            if(socket.readyState === WebSocket.OPEN){
+                socket.send(
+                    JSON.stringify({
+                        type: "error",
+                        message: "Server is waking up, try again in a moment"
+                    })
+                )
             }
         }
-
-        if(data.type === 'access-mode-update'){
-            if(currentRoomId && rooms.has(currentRoomId)){
-                const newMode = data.payload.accessMode;
-                const room = rooms.get(currentRoomId);
-                console.log(newMode)
-                room?.users.forEach((clienSocket) => {
-                    if(clienSocket !== socket && clienSocket.readyState === WebSocket.OPEN){
-                        clienSocket.send(JSON.stringify({
-                            type: "access-mode-update",
-                            payload: {
-                                accessMode: newMode
-                            }
-                        }))
-                    }
-                })
-            }
-        }
-        
     })
 
     socket.on('close', async (message) => {
