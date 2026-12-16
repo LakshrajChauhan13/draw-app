@@ -1,6 +1,6 @@
 "use client";
 
-import { CanvasEngine, Shapes } from "@/draw";
+import { CanvasEngine, Shapes, TextEditRequest } from "@/draw";
 import { useEffect, useRef, useState } from "react";
 import { SendMessage } from "react-use-websocket";
 import { CircleIcon, LineIcon, RectIcon, TriangleIcon } from "@/icons/icons";
@@ -18,16 +18,42 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useToggleModeAccess } from "../hooks/useToggleAccessModeMutation";
 import { PrivateCanvasPage } from "./PrivateCanvasPage";
-import { ChevronDown, Hand, Minus, MousePointer2, Plus } from "lucide-react";
+import {
+    ChevronDown,
+    Diamond,
+    Eraser,
+    Hand,
+    Minus,
+    MousePointer2,
+    MoveRight,
+    Pencil,
+    Plus,
+    Type,
+} from "lucide-react";
 import { useRouter } from "next/navigation";
 import { AlertDialogNew } from "./AlertDialogNew";
 
-export type ShapeType = "hand" | "selection" | "rect" | "line" | "circle" | "triangle";
+export type ShapeType =
+    | "hand"
+    | "selection"
+    | "rect"
+    | "diamond"
+    | "circle"
+    | "triangle"
+    | "arrow"
+    | "line"
+    | "freedraw"
+    | "text"
+    | "eraser";
 
 type toolType = {
     name: ShapeType;
     icon: React.ReactNode;
 };
+
+const MIN_FONT_SIZE = 10;
+const MAX_FONT_SIZE = 200;
+const FONT_STEP = 2;
 
 export function Canvas({
     roomId,
@@ -46,10 +72,15 @@ export function Canvas({
 }) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const engineRef = useRef<CanvasEngine | null>(null);
+    const textInputRef = useRef<HTMLTextAreaElement | null>(null);
 
-    const [currentTool, setCurrentTool] = useState<ShapeType>("rect");
+    const [currentTool, setCurrentTool] = useState<ShapeType>("selection");
     const [zoom, setZoom] = useState<number>(1);
     const [localAccessMode, setLocalAccessMode] = useState<AccessMode>(accessMode);
+
+    // Inline text editor overlay state
+    const [textEdit, setTextEdit] = useState<TextEditRequest | null>(null);
+    const [textValue, setTextValue] = useState<string>("");
 
     const { toggleAccessModeMutation } = useToggleModeAccess();
     const router = useRouter();
@@ -59,10 +90,15 @@ export function Canvas({
     const tools: toolType[] = [
         { name: "hand", icon: <Hand className="w-4 h-4" /> },
         { name: "selection", icon: <MousePointer2 className="w-4 h-4" /> },
-        { name: "circle", icon: <CircleIcon /> },
-        { name: "line", icon: <LineIcon /> },
         { name: "rect", icon: <RectIcon /> },
+        { name: "diamond", icon: <Diamond className="w-4 h-4" /> },
+        { name: "circle", icon: <CircleIcon /> },
         { name: "triangle", icon: <TriangleIcon /> },
+        { name: "arrow", icon: <MoveRight className="w-4 h-4" /> },
+        { name: "line", icon: <LineIcon /> },
+        { name: "freedraw", icon: <Pencil className="w-4 h-4" /> },
+        { name: "text", icon: <Type className="w-4 h-4" /> },
+        { name: "eraser", icon: <Eraser className="w-4 h-4" /> },
     ];
 
     // 1. Mount CanvasEngine & join room once
@@ -83,7 +119,14 @@ export function Canvas({
             gotExistingShapes,
             currentTool,
             isReadOnly,
-            (newScale) => setZoom(newScale)
+            {
+                onZoomChange: (newScale) => setZoom(newScale),
+                onRequestTextEdit: (req) => {
+                    setTextEdit(req);
+                    setTextValue(req.initialText);
+                },
+                onToolChange: (tool) => setCurrentTool(tool),
+            }
         );
         engineRef.current = engine;
 
@@ -91,16 +134,73 @@ export function Canvas({
             engine.destroy();
             engineRef.current = null;
         };
-        // Intentionally only re-init on room/socket change so pan/zoom isn't reset
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [roomId, sendMessage]);
 
-    // 2. Sync read-only changes without resetting pan/zoom
+    // 2. Focus inline textarea when text editing opens
+    useEffect(() => {
+        if (textEdit && textInputRef.current) {
+            textInputRef.current.focus();
+            const len = textInputRef.current.value.length;
+            textInputRef.current.setSelectionRange(len, len);
+        }
+        // Only trigger focus when opening a text session (not on every fontSize tick)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [textEdit?.shapeId, textEdit?.worldX, textEdit?.worldY]);
+
+    // 3. Sync read-only changes without resetting pan/zoom
     useEffect(() => {
         engineRef.current?.setReadOnly(isReadOnly);
     }, [isReadOnly]);
 
-    // 3. Handle incoming WebSocket events through CanvasEngine
+    // 4. Excalidraw-style keyboard shortcuts for tools
+    useEffect(() => {
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (
+                e.target instanceof HTMLInputElement ||
+                e.target instanceof HTMLTextAreaElement ||
+                e.ctrlKey ||
+                e.metaKey ||
+                e.altKey
+            ) {
+                return;
+            }
+
+            const keyMap: Record<string, ShapeType> = {
+                h: "hand",
+                v: "selection",
+                "1": "selection",
+                r: "rect",
+                "2": "rect",
+                d: "diamond",
+                "3": "diamond",
+                o: "circle",
+                "4": "circle",
+                a: "arrow",
+                "5": "arrow",
+                l: "line",
+                "6": "line",
+                p: "freedraw",
+                "7": "freedraw",
+                t: "text",
+                "8": "text",
+                e: "eraser",
+                "0": "eraser",
+            };
+
+            const nextTool = keyMap[e.key.toLowerCase()];
+            if (!nextTool) return;
+            if (isReadOnly && nextTool !== "hand") return;
+
+            setCurrentTool(nextTool);
+            engineRef.current?.setTool(nextTool);
+        };
+
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [isReadOnly]);
+
+    // 5. Handle incoming WebSocket events through CanvasEngine
     useEffect(() => {
         if (!lastMessage) return;
 
@@ -147,21 +247,77 @@ export function Canvas({
         engineRef.current?.setTool(tool);
     };
 
+    const handleCommitText = (returnToSelection: boolean = false) => {
+        if (!textEdit) return;
+        engineRef.current?.commitTextEdit(
+            textEdit.shapeId,
+            textValue,
+            textEdit.worldX,
+            textEdit.worldY,
+            textEdit.fontSize
+        );
+        setTextEdit(null);
+        setTextValue("");
+
+        if (returnToSelection) {
+            setCurrentTool("selection");
+            engineRef.current?.setTool("selection");
+        }
+    };
+
+    const handleTextKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+        // Ctrl/Cmd + Shift + '+' or '-' scales font size & box height (supports holding key)
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
+            const isIncrease =
+                e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd";
+            const isDecrease =
+                e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract";
+
+            if (isIncrease || isDecrease) {
+                e.preventDefault();
+                const delta = isIncrease ? FONT_STEP : -FONT_STEP;
+                setTextEdit((prev) =>
+                    prev
+                        ? {
+                              ...prev,
+                              fontSize: Math.max(
+                                  MIN_FONT_SIZE,
+                                  Math.min(MAX_FONT_SIZE, prev.fontSize + delta)
+                              ),
+                          }
+                        : null
+                );
+                return;
+            }
+        }
+
+        if (e.key === "Escape") {
+            e.preventDefault();
+            handleCommitText(true);
+            return;
+        }
+
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            handleCommitText(false);
+        }
+    };
+
     const getStatusBadge = () => {
         if (admin) {
             if (localAccessMode === "PRIVATE")
-                return { text: "Private (Only You)", style: "bg-red-500/20 text-red-300 border-red-500/50" };
+                return { text: "Private (Only You)", shortText: "Private", style: "bg-red-500/20 text-red-300 border-red-500/50" };
             if (localAccessMode === "PUBLIC_VIEW")
-                return { text: "Public (Read-Only for Guests)", style: "bg-blue-500/20 text-blue-300 border-blue-500/50" };
+                return { text: "Public (Read-Only for Guests)", shortText: "Read-Only", style: "bg-blue-500/20 text-blue-300 border-blue-500/50" };
             if (localAccessMode === "PUBLIC_EDIT")
-                return { text: "Public (Collaborative)", style: "bg-emerald-500/20 text-emerald-300 border-emerald-500/50" };
+                return { text: "Public (Collaborative)", shortText: "Collab", style: "bg-emerald-500/20 text-emerald-300 border-emerald-500/50" };
         } else {
             if (localAccessMode === "PUBLIC_VIEW")
-                return { text: "View Only Mode", style: "bg-amber-500/20 text-amber-300 border-amber-500/50" };
+                return { text: "View Only Mode", shortText: "View Only", style: "bg-amber-500/20 text-amber-300 border-amber-500/50" };
             if (localAccessMode === "PUBLIC_EDIT")
-                return { text: "Collaborative Mode", style: "bg-emerald-500/20 text-emerald-300 border-emerald-500/50" };
+                return { text: "Collaborative Mode", shortText: "Collab", style: "bg-emerald-500/20 text-emerald-300 border-emerald-500/50" };
         }
-        return { text: "", style: "" };
+        return { text: "", shortText: "", style: "" };
     };
 
     const statusBadge = getStatusBadge();
@@ -170,39 +326,71 @@ export function Canvas({
         return <PrivateCanvasPage errorMessage={"This canvas is private. You must be the owner to view it."} />;
     }
 
+    const lines = textValue.split("\n");
+    const lineHeightPx = textEdit ? textEdit.fontSize * zoom * 1.25 : 25;
+
     return (
-        <div className="relative w-screen h-screen overflow-hidden">
-            <canvas ref={canvasRef} className="block w-full h-full" />
+        <div className="relative w-screen h-[100dvh] overflow-hidden select-none">
+            {/* touch-none prevents mobile browser scroll/zoom from hijacking canvas gestures */}
+            <canvas ref={canvasRef} className="block w-full h-full touch-none" />
+
+            {/* Seamless Inline Text Editor (No border/outline, blinking caret, dynamic height & font) */}
+            {textEdit && (
+                <textarea
+                    ref={textInputRef}
+                    value={textValue}
+                    onChange={(e) => setTextValue(e.target.value)}
+                    onBlur={() => handleCommitText(false)}
+                    onKeyDown={handleTextKeyDown}
+                    style={{
+                        position: "fixed",
+                        left: `${textEdit.screenX}px`,
+                        top: `${textEdit.screenY}px`,
+                        fontSize: `${textEdit.fontSize * zoom}px`,
+                        lineHeight: `${lineHeightPx}px`,
+                        height: `${Math.max(1, lines.length) * lineHeightPx}px`,
+                        color: textEdit.color,
+                        fontFamily: "ui-sans-serif, system-ui, -apple-system, sans-serif",
+                    }}
+                    className="z-50 bg-transparent border-0 outline-none ring-0 shadow-none focus:outline-none focus:ring-0 resize-none overflow-hidden min-w-[2ch] p-0 m-0 whitespace-pre caret-white"
+                    cols={Math.max(2, ...lines.map((l) => l.length + 1))}
+                />
+            )}
 
             {/* Top-left Leave button */}
-            <div className="absolute top-4 left-4 z-50">
+            <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-50">
                 <AlertDialogNew
                     Trigger={"Leave"}
                     Title="Leaving the room"
                     Description="Are you sure that you want to leave the room?"
                     TriggerButtonStyle={
-                        "rounded-full cursor-pointer bg-red-800/30 text-red-500 backdrop-blur-2xl hover:text-white hover:bg-red-500 text-sm px-3 py-1.5"
+                        "rounded-full cursor-pointer bg-red-800/30 text-red-500 backdrop-blur-2xl hover:text-white hover:bg-red-500 text-xs sm:text-sm px-3 py-1.5"
                     }
                     ActionButtonVariant={"destructive"}
                     onClick={() => router.push("/dashboard")}
                 />
             </div>
 
-            {/* Top-right Access Mode Badge */}
-            <div className="absolute top-4 right-4 z-50 flex gap-2">
+            {/* Top-right Access Mode Badge (compact on mobile, full label on desktop) */}
+            <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-50 flex gap-2">
                 {admin ? (
                     <DropdownMenu>
                         <DropdownMenuTrigger
                             disabled={toggleAccessModeMutation.isPending}
-                            className={`group h-8 px-4 py-5 text-sm font-mono tracking-tighter rounded-full border shadow-md flex items-center gap-2 backdrop-blur-sm focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-neutral-400 border-dashed transition-all active:scale-95 ${statusBadge.style}`}
+                            className={`group h-8 sm:h-9 px-3 sm:px-4 text-xs sm:text-sm font-mono tracking-tighter rounded-full border shadow-md flex items-center gap-1.5 sm:gap-2 backdrop-blur-sm focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-neutral-400 border-dashed transition-all active:scale-95 ${statusBadge.style}`}
                         >
-                            <span className="relative flex h-2 w-2 mr-1">
+                            <span className="relative flex h-2 w-2">
                                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-current opacity-60"></span>
                                 <span className="relative inline-flex rounded-full h-2 w-2 bg-current"></span>
                             </span>
-                            {toggleAccessModeMutation.isPending ? "Updating..." : statusBadge.text}
+                            <span className="sm:hidden">
+                                {toggleAccessModeMutation.isPending ? "..." : statusBadge.shortText}
+                            </span>
+                            <span className="hidden sm:inline">
+                                {toggleAccessModeMutation.isPending ? "Updating..." : statusBadge.text}
+                            </span>
                             <ChevronDown
-                                className="w-4 h-4 ml-1 opacity-60 transition-transform group-data-[popup-open]:rotate-180"
+                                className="w-3.5 h-3.5 sm:w-4 sm:h-4 opacity-60 transition-transform group-data-[popup-open]:rotate-180"
                                 aria-hidden="true"
                             />
                         </DropdownMenuTrigger>
@@ -246,35 +434,36 @@ export function Canvas({
                     </DropdownMenu>
                 ) : (
                     <div
-                        className={`h-10 px-4 text-sm font-mono rounded-full border shadow-md flex items-center gap-2 backdrop-blur-sm border-dashed ${statusBadge.style}`}
+                        className={`h-8 sm:h-9 px-3 sm:px-4 text-xs sm:text-sm font-mono rounded-full border shadow-md flex items-center gap-1.5 sm:gap-2 backdrop-blur-sm border-dashed ${statusBadge.style}`}
                     >
-                        <span className="relative flex h-2 w-2 mr-1">
+                        <span className="relative flex h-2 w-2">
                             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-current opacity-60"></span>
                             <span className="relative inline-flex rounded-full h-2 w-2 bg-current"></span>
                         </span>
-                        {statusBadge.text}
+                        <span className="sm:hidden">{statusBadge.shortText}</span>
+                        <span className="hidden sm:inline">{statusBadge.text}</span>
                     </div>
                 )}
             </div>
 
-            {/* Top-center Toolbar */}
-            <div className="flex gap-2 absolute top-2 left-1/2 -translate-x-1/2 z-50 px-4 py-3 bg-neutral-900 rounded shadow-lg">
+            {/* Responsive Toolbar: bottom dock on mobile (horizontally scrollable), top-center on md+ */}
+            <div className="flex items-center gap-1 sm:gap-1.5 absolute bottom-3 md:bottom-auto md:top-3 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-1.5rem)] overflow-x-auto px-2.5 sm:px-3 py-2 bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-xl shadow-lg">
                 {tools.map((tool, idx) => (
-                    <ToolButton
-                        key={idx}
-                        currentTool={currentTool}
-                        tool={tool.name}
-                        handleToolChange={handleToolChange}
-                        // Hand tool stays enabled even in read-only mode so guests can pan
-                        disabled={isReadOnly && tool.name !== "hand"}
-                    >
-                        {tool.icon}
-                    </ToolButton>
+                    <div key={idx} className="shrink-0">
+                        <ToolButton
+                            currentTool={currentTool}
+                            tool={tool.name}
+                            handleToolChange={handleToolChange}
+                            disabled={isReadOnly && tool.name !== "hand"}
+                        >
+                            {tool.icon}
+                        </ToolButton>
+                    </div>
                 ))}
             </div>
 
-            {/* Bottom-left Zoom Controls (Excalidraw style) */}
-            <div className="absolute bottom-4 left-4 z-50 flex items-center gap-1 bg-neutral-900 border border-neutral-800 rounded-lg px-2 py-1 text-neutral-200 shadow-lg font-mono text-xs">
+            {/* Responsive Zoom Controls: sits above mobile dock, bottom-left on desktop */}
+            <div className="absolute bottom-16 left-3 md:bottom-4 md:left-4 z-50 flex items-center gap-0.5 sm:gap-1 bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-lg px-1.5 sm:px-2 py-1 text-neutral-200 shadow-lg font-mono text-xs">
                 <button
                     onClick={() => engineRef.current?.zoomOut()}
                     className="p-1.5 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
@@ -284,7 +473,7 @@ export function Canvas({
                 </button>
                 <button
                     onClick={() => engineRef.current?.resetZoom()}
-                    className="px-2 py-1 hover:bg-neutral-800 rounded transition-colors min-w-[3.25rem] text-center cursor-pointer"
+                    className="px-1.5 sm:px-2 py-1 hover:bg-neutral-800 rounded transition-colors min-w-[3rem] text-center cursor-pointer"
                     title="Reset Zoom (Ctrl+0)"
                 >
                     {Math.round(zoom * 100)}%
