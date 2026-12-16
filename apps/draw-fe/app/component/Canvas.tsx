@@ -1,6 +1,12 @@
 "use client";
 
-import { CanvasEngine, Shapes, TextEditRequest } from "@/draw";
+import {
+    CanvasEngine,
+    DEFAULT_SHAPE_STYLE,
+    Shapes,
+    ShapeStyle,
+    TextEditRequest,
+} from "@/draw";
 import { useEffect, useRef, useState } from "react";
 import { SendMessage } from "react-use-websocket";
 import { CircleIcon, LineIcon, RectIcon, TriangleIcon } from "@/icons/icons";
@@ -28,10 +34,13 @@ import {
     MoveRight,
     Pencil,
     Plus,
+    Redo2,
     Type,
+    Undo2,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { AlertDialogNew } from "./AlertDialogNew";
+import { PropertiesPanel } from "./PropertiesPanel";
 
 export type ShapeType =
     | "hand"
@@ -77,6 +86,12 @@ export function Canvas({
     const [currentTool, setCurrentTool] = useState<ShapeType>("selection");
     const [zoom, setZoom] = useState<number>(1);
     const [localAccessMode, setLocalAccessMode] = useState<AccessMode>(accessMode);
+
+    // Phase 3 UI state: properties panel + undo/redo
+    const [activeStyle, setActiveStyle] = useState<ShapeStyle>(DEFAULT_SHAPE_STYLE);
+    const [selectedShapes, setSelectedShapes] = useState<Shapes[]>([]);
+    const [canUndo, setCanUndo] = useState<boolean>(false);
+    const [canRedo, setCanRedo] = useState<boolean>(false);
 
     // Inline text editor overlay state
     const [textEdit, setTextEdit] = useState<TextEditRequest | null>(null);
@@ -126,6 +141,11 @@ export function Canvas({
                     setTextValue(req.initialText);
                 },
                 onToolChange: (tool) => setCurrentTool(tool),
+                onSelectionChange: (selected) => setSelectedShapes(selected),
+                onHistoryChange: (u, r) => {
+                    setCanUndo(u);
+                    setCanRedo(r);
+                },
             }
         );
         engineRef.current = engine;
@@ -144,7 +164,6 @@ export function Canvas({
             const len = textInputRef.current.value.length;
             textInputRef.current.setSelectionRange(len, len);
         }
-        // Only trigger focus when opening a text session (not on every fontSize tick)
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [textEdit?.shapeId, textEdit?.worldX, textEdit?.worldY]);
 
@@ -247,6 +266,11 @@ export function Canvas({
         engineRef.current?.setTool(tool);
     };
 
+    const handleStyleChange = (patch: Partial<ShapeStyle>) => {
+        setActiveStyle((prev) => ({ ...prev, ...patch }));
+        engineRef.current?.updateStyle(patch);
+    };
+
     const handleCommitText = (returnToSelection: boolean = false) => {
         if (!textEdit) return;
         engineRef.current?.commitTextEdit(
@@ -266,7 +290,6 @@ export function Canvas({
     };
 
     const handleTextKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-        // Ctrl/Cmd + Shift + '+' or '-' scales font size & box height (supports holding key)
         if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
             const isIncrease =
                 e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd";
@@ -328,13 +351,14 @@ export function Canvas({
 
     const lines = textValue.split("\n");
     const lineHeightPx = textEdit ? textEdit.fontSize * zoom * 1.25 : 25;
+    const isDrawingTool = !["hand", "selection", "eraser"].includes(currentTool);
+    const showPropertiesPanel = !isReadOnly && (selectedShapes.length > 0 || isDrawingTool);
 
     return (
         <div className="relative w-screen h-[100dvh] overflow-hidden select-none">
-            {/* touch-none prevents mobile browser scroll/zoom from hijacking canvas gestures */}
             <canvas ref={canvasRef} className="block w-full h-full touch-none" />
 
-            {/* Seamless Inline Text Editor (No border/outline, blinking caret, dynamic height & font) */}
+            {/* Seamless Inline Text Editor */}
             {textEdit && (
                 <textarea
                     ref={textInputRef}
@@ -357,6 +381,20 @@ export function Canvas({
                 />
             )}
 
+            {/* Left Properties Panel (Desktop sidebar / Mobile toggle drawer) */}
+            <PropertiesPanel
+                activeStyle={activeStyle}
+                selectedShapes={selectedShapes}
+                showPanel={showPropertiesPanel}
+                onStyleChange={handleStyleChange}
+                onBringToFront={() => engineRef.current?.bringToFront()}
+                onBringForward={() => engineRef.current?.bringForward()}
+                onSendBackward={() => engineRef.current?.sendBackward()}
+                onSendToBack={() => engineRef.current?.sendToBack()}
+                onDuplicate={() => engineRef.current?.duplicateSelected()}
+                onDelete={() => engineRef.current?.deleteSelected()}
+            />
+
             {/* Top-left Leave button */}
             <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-50">
                 <AlertDialogNew
@@ -371,7 +409,7 @@ export function Canvas({
                 />
             </div>
 
-            {/* Top-right Access Mode Badge (compact on mobile, full label on desktop) */}
+            {/* Top-right Access Mode Badge */}
             <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-50 flex gap-2">
                 {admin ? (
                     <DropdownMenu>
@@ -446,7 +484,7 @@ export function Canvas({
                 )}
             </div>
 
-            {/* Responsive Toolbar: bottom dock on mobile (horizontally scrollable), top-center on md+ */}
+            {/* Responsive Toolbar */}
             <div className="flex items-center gap-1 sm:gap-1.5 absolute bottom-3 md:bottom-auto md:top-3 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-1.5rem)] overflow-x-auto px-2.5 sm:px-3 py-2 bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-xl shadow-lg">
                 {tools.map((tool, idx) => (
                     <div key={idx} className="shrink-0">
@@ -462,29 +500,52 @@ export function Canvas({
                 ))}
             </div>
 
-            {/* Responsive Zoom Controls: sits above mobile dock, bottom-left on desktop */}
-            <div className="absolute bottom-16 left-3 md:bottom-4 md:left-4 z-50 flex items-center gap-0.5 sm:gap-1 bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-lg px-1.5 sm:px-2 py-1 text-neutral-200 shadow-lg font-mono text-xs">
-                <button
-                    onClick={() => engineRef.current?.zoomOut()}
-                    className="p-1.5 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
-                    title="Zoom Out"
-                >
-                    <Minus className="w-3.5 h-3.5" />
-                </button>
-                <button
-                    onClick={() => engineRef.current?.resetZoom()}
-                    className="px-1.5 sm:px-2 py-1 hover:bg-neutral-800 rounded transition-colors min-w-[3rem] text-center cursor-pointer"
-                    title="Reset Zoom (Ctrl+0)"
-                >
-                    {Math.round(zoom * 100)}%
-                </button>
-                <button
-                    onClick={() => engineRef.current?.zoomIn()}
-                    className="p-1.5 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
-                    title="Zoom In"
-                >
-                    <Plus className="w-3.5 h-3.5" />
-                </button>
+            {/* Bottom-left Zoom + Undo/Redo Controls */}
+            <div className="absolute bottom-16 left-3 md:bottom-4 md:left-4 z-50 flex items-center gap-2">
+                <div className="flex items-center gap-0.5 sm:gap-1 bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-lg px-1.5 sm:px-2 py-1 text-neutral-200 shadow-lg font-mono text-xs">
+                    <button
+                        onClick={() => engineRef.current?.zoomOut()}
+                        className="p-1.5 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
+                        title="Zoom Out"
+                    >
+                        <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                        onClick={() => engineRef.current?.resetZoom()}
+                        className="px-1.5 sm:px-2 py-1 hover:bg-neutral-800 rounded transition-colors min-w-[3rem] text-center cursor-pointer"
+                        title="Reset Zoom (Ctrl+0)"
+                    >
+                        {Math.round(zoom * 100)}%
+                    </button>
+                    <button
+                        onClick={() => engineRef.current?.zoomIn()}
+                        className="p-1.5 hover:bg-neutral-800 rounded transition-colors cursor-pointer"
+                        title="Zoom In"
+                    >
+                        <Plus className="w-3.5 h-3.5" />
+                    </button>
+                </div>
+
+                {!isReadOnly && (
+                    <div className="flex items-center gap-0.5 bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-lg px-1.5 py-1 text-neutral-200 shadow-lg">
+                        <button
+                            onClick={() => engineRef.current?.undo()}
+                            disabled={!canUndo}
+                            className="p-1.5 hover:bg-neutral-800 rounded transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Undo (Ctrl+Z)"
+                        >
+                            <Undo2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                            onClick={() => engineRef.current?.redo()}
+                            disabled={!canRedo}
+                            className="p-1.5 hover:bg-neutral-800 rounded transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Redo (Ctrl+Shift+Z)"
+                        >
+                            <Redo2 className="w-3.5 h-3.5" />
+                        </button>
+                    </div>
+                )}
             </div>
         </div>
     );
