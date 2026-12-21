@@ -1,4 +1,4 @@
-import { WebSocket, WebSocketServer } from "ws";
+import { RawData, WebSocket, WebSocketServer } from "ws";
 import jwt, { JwtPayload } from "jsonwebtoken";
 import { JWT_SECRET_KEY } from "@repo/backend-common/config";
 import { client, Prisma } from "@repo/db/client";
@@ -158,7 +158,7 @@ async function startWebSocketServer() {
         // Serialize async message processing per socket so DB writes never race
         let messageQueue = Promise.resolve();
 
-        const handleMessage = async (rawMessage: WebSocket.RawData) => {
+        const handleMessage = async (rawMessage: RawData) => {
             try {
                 const rawJson = JSON.parse(rawMessage.toString());
                 const parsed = wsClientMessageSchema.safeParse(rawJson);
