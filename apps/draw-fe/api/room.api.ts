@@ -1,5 +1,6 @@
 import { AccessMode } from "@/app/component/RoomCanvas";
 import { axiosTnstance } from "@/utils/axiosInstance";
+import { shapeSchema, Shapes } from "@repo/common/types";
 
 export async function userSignUpApi(username: string, email: string, password: string){
     const response = await axiosTnstance.post('/signup', {
@@ -40,17 +41,29 @@ export async function deleteRoomApi(id: string) {
 
 export async function getExistingShapes(roomId: string, cookieHeader?: string){
     const response = await axiosTnstance.get(`/room/chats/${roomId}`, {
-        headers: cookieHeader ? { Cookie: cookieHeader } : undefined
+        headers: cookieHeader ? { Cookie: cookieHeader } : undefined,
+    });
+
+    const { elements, messages, accessMode, admin, roomRevision } = response.data;
+
+    const rawShapes: unknown[] =
+        Array.isArray(elements) && elements.length > 0
+            ? elements
+            : (messages ?? []).map((x: { message: string }) => JSON.parse(x.message));
+
+    const shapes: Shapes[] = [];
+    for (const item of rawShapes) {
+        const parsed = shapeSchema.safeParse(item);
+        if (parsed.success) {
+            shapes.push(parsed.data);
+        }
     }
-);
-    const { messages, accessMode, admin } = response.data
-    const shapes = messages.map((x : { message: string }) => {
-        const message = JSON.parse(x.message)
-        return message;
-    })
 
     return {
-        shapes, accessMode, admin
+        shapes,
+        accessMode,
+        admin,
+        roomRevision: typeof roomRevision === "number" ? roomRevision : 0,
     };
 }
 

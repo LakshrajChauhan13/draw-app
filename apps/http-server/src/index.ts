@@ -262,59 +262,86 @@ app.delete('/room/:id', userMiddleware, async (req, res) => {               // t
     }
 })
 
-app.get('/room/chats/:roomId', optionalUserMiddleware, async (req: OptionalAuthRequest, res) => {        // get all the chats/shapes of the room
+app.get('/room/chats/:roomId', optionalUserMiddleware, async (req: OptionalAuthRequest, res) => {             //get all the chats/shapes of the room
     const roomId = req.params.roomId as string;
     const userId = req.userId;
 
     const room = await client.room.findUnique({
-        where: {
-            id: roomId
-        }, 
+        where: { id: roomId },
         select: {
             accessMode: true,
-            adminId: true
-        }
-    })
+            adminId: true,
+            revision: true,
+        },
+    });
 
-    if(!room){
-        return res.status(401).json({
-            message: "Room not found"
-        })
+    if (!room) {
+        return res.status(404).json({
+            message: "Room not found",
+        });
     }
-    
-    const isAdmin = userId === room?.adminId;
-    const isPrivate = room?.accessMode === 'PRIVATE';
-    
-    if(!isAdmin && isPrivate){
+
+    const isAdmin = userId === room.adminId;
+    const isPrivate = room.accessMode === 'PRIVATE';
+
+    if (!isAdmin && isPrivate) {
         return res.status(403).json({
-            message: "This canvas is private. You must be the owner to view it."    
-        })
+            message: "This canvas is private. You must be the owner to view it.",
+        });
     }
-   
-    try{
-        const chats = await client.chat.findMany({
-            where:{
-                roomId: roomId
-            }
-    })
-    return res.json({
-        messages: chats,
-        accessMode: room.accessMode,
-        admin: isAdmin
-    })
-    
-    }catch(err){
-        if(err instanceof Prisma.PrismaClientInitializationError){
+
+    try {
+        const sceneElements = await client.sceneElement.findMany({
+            where: {
+                roomId,
+                isDeleted: false,
+            },
+            orderBy: {
+                orderKey: 'asc',
+            },
+            select: {
+                elementId: true,
+                data: true,
+                orderKey: true,
+                version: true,
+                isDeleted: true,
+            },
+        });
+
+        const elements = sceneElements.map((el) => ({
+            ...(el.data && typeof el.data === 'object' ? (el.data as Record<string, unknown>) : {}),
+            id: el.elementId,
+            orderKey: el.orderKey,
+            version: el.version,
+            isDeleted: el.isDeleted,
+        }));
+
+        // Legacy fallback: if room still only has old Chat rows, return them too
+        const messages = elements.length === 0 ? 
+                await client.chat.findMany({
+                      where: { roomId },
+                      orderBy: { id: 'asc' },
+                })
+                : [];
+
+        return res.json({
+            elements,
+            messages,
+            roomRevision: room.revision,
+            accessMode: room.accessMode,
+            admin: isAdmin,
+        });
+    } catch (err) {
+        if (err instanceof Prisma.PrismaClientInitializationError) {
             return res.status(503).json({
-                message: "Database unavailable, try again later!"
-            })
+                message: "Database unavailable, try again later!",
+            });
         }
         return res.status(500).json({
-            message: "Failed to fetch chats, try again later!"
-        })
+            message: "Failed to fetch scene elements, try again later!",
+        });
     }
-
-})
+});
 
 app.get('/all/rooms', userMiddleware, async (req, res) => {                 // get all rooms of the user
     const userId = req.id;

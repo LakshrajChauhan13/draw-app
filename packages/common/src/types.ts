@@ -362,3 +362,48 @@ export type Shapes = z.infer<typeof shapeSchema>;
 export type SceneDocument = z.infer<typeof sceneDocumentSchema>;
 export type WSClientMessage = z.infer<typeof wsClientMessageSchema>;
 export type WSServerMessage = z.infer<typeof wsServerMessageSchema>;
+
+// --- COLLATION-SAFE FRACTIONAL Z-ORDER KEYS (lowercase a-z only) ---
+const ORDER_ALPHABET = "abcdefghijklmnopqrstuvwxyz";
+const ORDER_BASE = ORDER_ALPHABET.length;
+
+export function generateOrderKeyBetween(prev: string | null, next: string | null): string {
+    if (prev && next && prev >= next) {
+        return generateOrderKeyBetween(prev, null);
+    }
+
+    const a = prev ?? "";
+    const b = next ?? "";
+    let result = "";
+    let i = 0;
+
+    while (true) {
+        const aCode = i < a.length ? ORDER_ALPHABET.indexOf(a[i]!) : 0;
+        const bCode = i < b.length ? ORDER_ALPHABET.indexOf(b[i]!) : ORDER_BASE;
+
+        if (aCode === bCode) {
+            result += ORDER_ALPHABET[aCode]!;
+            i++;
+            continue;
+        }
+
+        if (bCode - aCode > 1) {
+            const mid = Math.floor((aCode + bCode) / 2);
+            result += ORDER_ALPHABET[mid]!;
+            return result;
+        }
+
+        result += ORDER_ALPHABET[aCode]!;
+        i++;
+        while (true) {
+            const nextACode = i < a.length ? ORDER_ALPHABET.indexOf(a[i]!) : 0;
+            if (ORDER_BASE - nextACode > 1) {
+                const mid = Math.floor((nextACode + ORDER_BASE) / 2);
+                result += ORDER_ALPHABET[mid]!;
+                return result;
+            }
+            result += ORDER_ALPHABET[nextACode]!;
+            i++;
+        }
+    }
+}
