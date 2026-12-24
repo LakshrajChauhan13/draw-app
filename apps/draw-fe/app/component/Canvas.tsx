@@ -9,7 +9,7 @@ import {
     TextEditRequest,
 } from "@/draw";
 import { useEffect, useRef, useState } from "react";
-import { SendMessage } from "react-use-websocket";
+import { ReadyState, SendMessage } from "react-use-websocket";
 import { CircleIcon, LineIcon, RectIcon, TriangleIcon } from "@/icons/icons";
 import ToolButton from "./ShapesButton";
 import { toast } from "sonner";
@@ -88,6 +88,8 @@ export function Canvas({
     gotExistingShapes,
     accessMode,
     admin,
+    initialRevision,
+    readyState
 }: {
     roomId: string;
     sendMessage: SendMessage;
@@ -95,6 +97,8 @@ export function Canvas({
     gotExistingShapes: Shapes[];
     accessMode: AccessMode;
     admin: boolean;
+    initialRevision: number;
+    readyState: ReadyState;
 }) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const engineRef = useRef<CanvasEngine | null>(null);
@@ -141,12 +145,12 @@ export function Canvas({
         const canvas = canvasRef.current;
         if (!canvas) return;
 
-        sendMessage(
-            JSON.stringify({
-                type: "join",
-                payload: { roomId },
-            })
-        );
+        // sendMessage(
+        //     JSON.stringify({
+        //         type: "join",
+        //         payload: { roomId },
+        //     })
+        // );
 
         const engine = new CanvasEngine(
             canvas,
@@ -155,6 +159,7 @@ export function Canvas({
             currentTool,
             isReadOnly,
             {
+                initialRevision,
                 onZoomChange: (newScale) => setZoom(newScale),
                 onRequestTextEdit: (req) => {
                     setTextEdit(req);
@@ -176,6 +181,21 @@ export function Canvas({
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [roomId, sendMessage]);
+
+    // 1B. Join room on initial connect AND automatically catch up after any reconnect
+    useEffect(() => {
+        if (readyState !== ReadyState.OPEN) return;
+
+        const lastKnownRevision =
+            engineRef.current?.getRoomRevision() ?? initialRevision;
+
+        sendMessage(
+            JSON.stringify({
+                type: "join",
+                payload: { roomId, lastKnownRevision },
+            })
+        );
+    }, [readyState, roomId, sendMessage, initialRevision]);
 
     // 2. Focus inline textarea when text editing opens
     useEffect(() => {

@@ -10,12 +10,17 @@ import {
     ResizeHandle,
     SELECTION_PADDING,
 } from "@/utils/hitDetection";
+import {
+    FillStyle,
+    generateOrderKeyBetween,
+    Point,
+    Shapes,
+    StrokeStyle,
+} from "@repo/common/types";
 import { SendMessage } from "react-use-websocket";
 
-export type StrokeStyle = "solid" | "dashed" | "dotted";
-export type FillStyle = "solid" | "translucent";
+export type { FillStyle, Point, Shapes, StrokeStyle };
 export type CanvasTheme = "dark" | "light";
-export type Point = { x: number; y: number };
 
 type EraserTrailPoint = { x: number; y: number; time: number };
 
@@ -46,74 +51,6 @@ export const DEFAULT_SHAPE_STYLE: ShapeStyle = {
     opacity: 1,
     roundness: 0,
 };
-
-type BaseShape = {
-    id: string;
-    strokeColor?: string;
-    backgroundColor?: string;
-    fillStyle?: FillStyle;
-    strokeWidth?: number;
-    strokeStyle?: StrokeStyle;
-    opacity?: number;
-    roundness?: number;
-};
-
-export type Shapes =
-    | (BaseShape & {
-          type: "rect";
-          startX: number;
-          startY: number;
-          width: number;
-          height: number;
-      })
-    | (BaseShape & {
-          type: "circle";
-          startX: number;
-          startY: number;
-          endX: number;
-          endY: number;
-      })
-    | (BaseShape & {
-          type: "diamond";
-          startX: number;
-          startY: number;
-          endX: number;
-          endY: number;
-      })
-    | (BaseShape & {
-          type: "line";
-          startX: number;
-          startY: number;
-          endX: number;
-          endY: number;
-      })
-    | (BaseShape & {
-          type: "arrow";
-          startX: number;
-          startY: number;
-          endX: number;
-          endY: number;
-      })
-    | (BaseShape & {
-          type: "triangle";
-          startX: number;
-          startY: number;
-          endX: number;
-          endY: number;
-      })
-    | (BaseShape & {
-          type: "freedraw";
-          points: Point[];
-      })
-    | (BaseShape & {
-          type: "text";
-          startX: number;
-          startY: number;
-          width: number;
-          height: number;
-          text: string;
-          fontSize?: number;
-      });
 
 export interface Viewport {
     offsetX: number;
@@ -188,6 +125,7 @@ export class CanvasEngine {
     private shapes: Shapes[];
     private tool: ShapeType;
     private isReadOnly: boolean;
+    private roomRevision = 0;
 
     private onZoomChange?: (scale: number) => void;
     private onRequestTextEdit?: (req: TextEditRequest) => void;
@@ -255,6 +193,7 @@ export class CanvasEngine {
         initialTool: ShapeType,
         isReadOnly: boolean,
         callbacks?: {
+            initialRevision?: number;
             onZoomChange?: (scale: number) => void;
             onRequestTextEdit?: (req: TextEditRequest) => void;
             onToolChange?: (tool: ShapeType) => void;
@@ -271,6 +210,10 @@ export class CanvasEngine {
         this.ctx = ctx;
         this.sendMessage = sendMessage;
         this.shapes = existingShapes;
+        this.roomRevision = callbacks?.initialRevision ?? 0;
+        this.ensureOrderKeys();
+        this.sortShapesByOrderKey();
+
         this.tool = initialTool;
         this.isReadOnly = isReadOnly;
         this.onZoomChange = callbacks?.onZoomChange;
@@ -286,6 +229,41 @@ export class CanvasEngine {
     }
 
     // --- PUBLIC API ---
+
+    public getRoomRevision(): number {
+        return this.roomRevision;
+    }
+
+    public handleAck(payload: {
+        opId: string;
+        roomRevision: number;
+        shapeId?: string;
+        version?: number;
+    }) {
+        if (payload.roomRevision > this.roomRevision) {
+            this.roomRevision = payload.roomRevision;
+        }
+        if (payload.shapeId && payload.version !== undefined) {
+            const target = this.shapes.find((s) => s.id === payload.shapeId);
+            if (target) {
+                target.version = payload.version;
+            }
+        }
+    }
+
+    public applySyncState(shapes: Shapes[], roomRevision: number) {
+        this.shapes = shapes;
+        this.roomRevision = roomRevision;
+        this.ensureOrderKeys();
+        this.sortShapesByOrderKey();
+
+        const validIds = new Set(this.shapes.map((s) => s.id));
+        for (const id of Array.from(this.selectedIds)) {
+            if (!validIds.has(id)) this.selectedIds.delete(id);
+        }
+        this.notifySelectionChange();
+        this.render();
+    }
 
     public setTool(tool: ShapeType) {
         this.tool = tool;
@@ -324,11 +302,24 @@ export class CanvasEngine {
 
     public importShapes(imported: Shapes[]) {
         if (this.isReadOnly || imported.length === 0) return;
-        this.shapes.push(...imported);
-        this.selectedIds = new Set(imported.map((s) => s.id));
-        this.pushHistory({ type: "add", shapes: imported.map((s) => structuredClone(s)) });
-        for (const shape of imported) {
-            this.sendMessage(JSON.stringify({ type: "draw", payload: { shape } }));
+
+        const prepared = imported.map((s) => {
+            const copy = structuredClone(s);
+            copy.orderKey = this.getNextTopOrderKey();
+            this.shapes.push(copy);
+            return copy;
+        });
+
+        this.selectedIds = new Set(prepared.map((s) => s.id));
+        this.pushHistory({ type: "add", shapes: prepared.map((s) => structuredClone(s)) });
+        for (const shape of prepared) {
+            this.sendMessage(
+                JSON.stringify({
+                    type: "draw",
+                    opId: crypto.randomUUID(),
+                    payload: { shape },
+                })
+            );
         }
         this.switchToSelectionTool();
         this.notifySelectionChange();
@@ -372,7 +363,13 @@ export class CanvasEngine {
 
         this.pushHistory({ type: "update", before, after });
         for (const s of selected) {
-            this.sendMessage(JSON.stringify({ type: "update-shape", payload: { shape: s } }));
+            this.sendMessage(
+                JSON.stringify({
+                    type: "update-shape",
+                    opId: crypto.randomUUID(),
+                    payload: { shape: s },
+                })
+            );
         }
 
         this.notifySelectionChange();
@@ -390,7 +387,13 @@ export class CanvasEngine {
                 this.shapes = this.shapes.filter((s) => !ids.has(s.id));
                 ids.forEach((id) => {
                     this.selectedIds.delete(id);
-                    this.sendMessage(JSON.stringify({ type: "delete-shape", payload: { shapeId: id } }));
+                    this.sendMessage(
+                        JSON.stringify({
+                            type: "delete-shape",
+                            opId: crypto.randomUUID(),
+                            payload: { shapeId: id },
+                        })
+                    );
                 });
                 break;
             }
@@ -398,8 +401,15 @@ export class CanvasEngine {
                 for (const s of entry.shapes) {
                     const restored = structuredClone(s);
                     this.shapes.push(restored);
-                    this.sendMessage(JSON.stringify({ type: "draw", payload: { shape: restored } }));
+                    this.sendMessage(
+                        JSON.stringify({
+                            type: "draw",
+                            opId: crypto.randomUUID(),
+                            payload: { shape: restored },
+                        })
+                    );
                 }
+                this.sortShapesByOrderKey();
                 break;
             }
             case "update": {
@@ -407,9 +417,14 @@ export class CanvasEngine {
                     const idx = this.shapes.findIndex((s) => s.id === prev.id);
                     if (idx !== -1) {
                         const restored = structuredClone(prev);
+                        restored.version = this.shapes[idx]!.version;
                         this.shapes[idx] = restored;
                         this.sendMessage(
-                            JSON.stringify({ type: "update-shape", payload: { shape: restored } })
+                            JSON.stringify({
+                                type: "update-shape",
+                                opId: crypto.randomUUID(),
+                                payload: { shape: restored },
+                            })
                         );
                     }
                 }
@@ -417,6 +432,7 @@ export class CanvasEngine {
             }
             case "reorder": {
                 this.applyIdOrder(entry.beforeIds);
+                this.reassignAndSyncOrderKeys();
                 break;
             }
         }
@@ -436,8 +452,15 @@ export class CanvasEngine {
                 for (const s of entry.shapes) {
                     const restored = structuredClone(s);
                     this.shapes.push(restored);
-                    this.sendMessage(JSON.stringify({ type: "draw", payload: { shape: restored } }));
+                    this.sendMessage(
+                        JSON.stringify({
+                            type: "draw",
+                            opId: crypto.randomUUID(),
+                            payload: { shape: restored },
+                        })
+                    );
                 }
+                this.sortShapesByOrderKey();
                 break;
             }
             case "delete": {
@@ -445,7 +468,13 @@ export class CanvasEngine {
                 this.shapes = this.shapes.filter((s) => !ids.has(s.id));
                 ids.forEach((id) => {
                     this.selectedIds.delete(id);
-                    this.sendMessage(JSON.stringify({ type: "delete-shape", payload: { shapeId: id } }));
+                    this.sendMessage(
+                        JSON.stringify({
+                            type: "delete-shape",
+                            opId: crypto.randomUUID(),
+                            payload: { shapeId: id },
+                        })
+                    );
                 });
                 break;
             }
@@ -454,9 +483,14 @@ export class CanvasEngine {
                     const idx = this.shapes.findIndex((s) => s.id === next.id);
                     if (idx !== -1) {
                         const restored = structuredClone(next);
+                        restored.version = this.shapes[idx]!.version;
                         this.shapes[idx] = restored;
                         this.sendMessage(
-                            JSON.stringify({ type: "update-shape", payload: { shape: restored } })
+                            JSON.stringify({
+                                type: "update-shape",
+                                opId: crypto.randomUUID(),
+                                payload: { shape: restored },
+                            })
                         );
                     }
                 }
@@ -464,6 +498,7 @@ export class CanvasEngine {
             }
             case "reorder": {
                 this.applyIdOrder(entry.afterIds);
+                this.reassignAndSyncOrderKeys();
                 break;
             }
         }
@@ -481,16 +516,24 @@ export class CanvasEngine {
         const clones = selected.map((s) => {
             const copy = structuredClone(s);
             copy.id = crypto.randomUUID();
+            copy.version = undefined;
+            copy.orderKey = this.getNextTopOrderKey();
             translateShape(copy, 20, 20);
+            this.shapes.push(copy);
             return copy;
         });
 
-        this.shapes.push(...clones);
         this.selectedIds = new Set(clones.map((c) => c.id));
         this.pushHistory({ type: "add", shapes: clones.map((c) => structuredClone(c)) });
 
         for (const c of clones) {
-            this.sendMessage(JSON.stringify({ type: "draw", payload: { shape: c } }));
+            this.sendMessage(
+                JSON.stringify({
+                    type: "draw",
+                    opId: crypto.randomUUID(),
+                    payload: { shape: c },
+                })
+            );
         }
 
         this.notifySelectionChange();
@@ -508,47 +551,107 @@ export class CanvasEngine {
         this.render();
 
         for (const shapeId of idsToDelete) {
-            this.sendMessage(JSON.stringify({ type: "delete-shape", payload: { shapeId } }));
+            this.sendMessage(
+                JSON.stringify({
+                    type: "delete-shape",
+                    opId: crypto.randomUUID(),
+                    payload: { shapeId },
+                })
+            );
         }
     }
 
     public bringToFront() {
-        if (this.selectedIds.size === 0) return;
+        if (this.isReadOnly || this.selectedIds.size === 0) return;
+        this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
         const unselected = this.shapes.filter((s) => !this.selectedIds.has(s.id));
         const selected = this.shapes.filter((s) => this.selectedIds.has(s.id));
+
+        let prevKey =
+            unselected.length > 0 ? unselected[unselected.length - 1]!.orderKey ?? null : null;
+        for (const s of selected) {
+            s.orderKey = generateOrderKeyBetween(prevKey, null);
+            prevKey = s.orderKey;
+            this.emitReorder(s);
+        }
+
         this.shapes = [...unselected, ...selected];
         this.recordReorder(beforeIds);
     }
 
     public sendToBack() {
-        if (this.selectedIds.size === 0) return;
+        if (this.isReadOnly || this.selectedIds.size === 0) return;
+        this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
         const selected = this.shapes.filter((s) => this.selectedIds.has(s.id));
         const unselected = this.shapes.filter((s) => !this.selectedIds.has(s.id));
+
+        const nextKey = unselected.length > 0 ? unselected[0]!.orderKey ?? null : null;
+        let prevKey: string | null = null;
+        for (const s of selected) {
+            s.orderKey = generateOrderKeyBetween(prevKey, nextKey);
+            prevKey = s.orderKey;
+            this.emitReorder(s);
+        }
+
         this.shapes = [...selected, ...unselected];
         this.recordReorder(beforeIds);
     }
 
     public bringForward() {
-        if (this.selectedIds.size === 0) return;
+        if (this.isReadOnly || this.selectedIds.size === 0) return;
+        this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
+        const moved: Shapes[] = [];
+
         for (let i = this.shapes.length - 2; i >= 0; i--) {
-            if (this.selectedIds.has(this.shapes[i].id) && !this.selectedIds.has(this.shapes[i + 1].id)) {
-                [this.shapes[i], this.shapes[i + 1]] = [this.shapes[i + 1], this.shapes[i]];
+            if (
+                this.selectedIds.has(this.shapes[i]!.id) &&
+                !this.selectedIds.has(this.shapes[i + 1]!.id)
+            ) {
+                [this.shapes[i], this.shapes[i + 1]] = [this.shapes[i + 1]!, this.shapes[i]!];
+                moved.push(this.shapes[i + 1]!);
             }
         }
+
+        for (const s of moved) {
+            const idx = this.shapes.indexOf(s);
+            const prevKey = idx > 0 ? this.shapes[idx - 1]!.orderKey ?? null : null;
+            const nextKey =
+                idx < this.shapes.length - 1 ? this.shapes[idx + 1]!.orderKey ?? null : null;
+            s.orderKey = generateOrderKeyBetween(prevKey, nextKey);
+            this.emitReorder(s);
+        }
+
         this.recordReorder(beforeIds);
     }
 
     public sendBackward() {
-        if (this.selectedIds.size === 0) return;
+        if (this.isReadOnly || this.selectedIds.size === 0) return;
+        this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
+        const moved: Shapes[] = [];
+
         for (let i = 1; i < this.shapes.length; i++) {
-            if (this.selectedIds.has(this.shapes[i].id) && !this.selectedIds.has(this.shapes[i - 1].id)) {
-                [this.shapes[i], this.shapes[i - 1]] = [this.shapes[i - 1], this.shapes[i]];
+            if (
+                this.selectedIds.has(this.shapes[i]!.id) &&
+                !this.selectedIds.has(this.shapes[i - 1]!.id)
+            ) {
+                [this.shapes[i], this.shapes[i - 1]] = [this.shapes[i - 1]!, this.shapes[i]!];
+                moved.push(this.shapes[i - 1]!);
             }
         }
+
+        for (const s of moved) {
+            const idx = this.shapes.indexOf(s);
+            const prevKey = idx > 0 ? this.shapes[idx - 1]!.orderKey ?? null : null;
+            const nextKey =
+                idx < this.shapes.length - 1 ? this.shapes[idx + 1]!.orderKey ?? null : null;
+            s.orderKey = generateOrderKeyBetween(prevKey, nextKey);
+            this.emitReorder(s);
+        }
+
         this.recordReorder(beforeIds);
     }
 
@@ -570,17 +673,23 @@ export class CanvasEngine {
             }
 
             if (!trimmed.trim()) {
-                const removed = structuredClone(this.shapes[idx]);
+                const removed = structuredClone(this.shapes[idx]!);
                 this.shapes.splice(idx, 1);
                 this.selectedIds.delete(shapeId);
                 this.pushHistory({ type: "delete", shapes: [removed] });
                 this.notifySelectionChange();
                 this.render();
-                this.sendMessage(JSON.stringify({ type: "delete-shape", payload: { shapeId } }));
+                this.sendMessage(
+                    JSON.stringify({
+                        type: "delete-shape",
+                        opId: crypto.randomUUID(),
+                        payload: { shapeId },
+                    })
+                );
                 return;
             }
 
-            const existing = this.shapes[idx];
+            const existing = this.shapes[idx]!;
             if (existing.type === "text") {
                 const before = structuredClone(existing);
                 const { width, height } = measureTextBounds(this.ctx, trimmed, fontSize);
@@ -595,7 +704,11 @@ export class CanvasEngine {
                 });
                 this.render();
                 this.sendMessage(
-                    JSON.stringify({ type: "update-shape", payload: { shape: existing } })
+                    JSON.stringify({
+                        type: "update-shape",
+                        opId: crypto.randomUUID(),
+                        payload: { shape: existing },
+                    })
                 );
             }
             return;
@@ -616,6 +729,7 @@ export class CanvasEngine {
             height,
             text: trimmed,
             fontSize,
+            orderKey: this.getNextTopOrderKey(),
             strokeColor: this.activeStyle.strokeColor,
             opacity: this.activeStyle.opacity,
         };
@@ -623,18 +737,39 @@ export class CanvasEngine {
         this.shapes.push(newShape);
         this.pushHistory({ type: "add", shapes: [structuredClone(newShape)] });
         this.render();
-        this.sendMessage(JSON.stringify({ type: "draw", payload: { shape: newShape } }));
+        this.sendMessage(
+            JSON.stringify({
+                type: "draw",
+                opId: crypto.randomUUID(),
+                payload: { shape: newShape },
+            })
+        );
     }
 
-    public addRemoteShape(shape: Shapes) {
-        this.shapes.push(shape);
+    public addRemoteShape(shape: Shapes, roomRevision?: number) {
+        if (roomRevision !== undefined && roomRevision > this.roomRevision) {
+            this.roomRevision = roomRevision;
+        }
+        const existingIdx = this.shapes.findIndex((s) => s.id === shape.id);
+        if (existingIdx !== -1) {
+            this.shapes[existingIdx] = shape;
+        } else {
+            this.shapes.push(shape);
+        }
+        this.sortShapesByOrderKey();
         this.render();
     }
 
-    public updateRemoteShape(updatedShape: Shapes) {
+    public updateRemoteShape(updatedShape: Shapes, roomRevision?: number) {
+        if (roomRevision !== undefined && roomRevision > this.roomRevision) {
+            this.roomRevision = roomRevision;
+        }
         const idx = this.shapes.findIndex((s) => s.id === updatedShape.id);
         if (idx !== -1) {
             this.shapes[idx] = updatedShape;
+            if (updatedShape.orderKey) {
+                this.sortShapesByOrderKey();
+            }
             if (this.selectedIds.has(updatedShape.id)) {
                 this.notifySelectionChange();
             }
@@ -642,7 +777,27 @@ export class CanvasEngine {
         }
     }
 
-    public deleteRemoteShape(shapeId: string) {
+    public reorderRemoteShape(
+        shapeId: string,
+        orderKey: string,
+        version?: number,
+        roomRevision?: number
+    ) {
+        if (roomRevision !== undefined && roomRevision > this.roomRevision) {
+            this.roomRevision = roomRevision;
+        }
+        const target = this.shapes.find((s) => s.id === shapeId);
+        if (!target) return;
+        target.orderKey = orderKey;
+        if (version !== undefined) target.version = version;
+        this.sortShapesByOrderKey();
+        this.render();
+    }
+
+    public deleteRemoteShape(shapeId: string, roomRevision?: number) {
+        if (roomRevision !== undefined && roomRevision > this.roomRevision) {
+            this.roomRevision = roomRevision;
+        }
         const idx = this.shapes.findIndex((s) => s.id === shapeId);
         if (idx !== -1) {
             this.shapes.splice(idx, 1);
@@ -651,6 +806,15 @@ export class CanvasEngine {
             }
             this.render();
         }
+    }
+
+    public clearRemoteCanvas(roomRevision?: number) {
+        if (roomRevision !== undefined && roomRevision > this.roomRevision) {
+            this.roomRevision = roomRevision;
+        }
+        this.shapes = [];
+        this.clearSelection();
+        this.render();
     }
 
     public setCollaboratorPreview(shape: Shapes | null) {
@@ -685,7 +849,57 @@ export class CanvasEngine {
         }
     }
 
-    // --- HISTORY & SELECTION HELPERS ---
+    // --- HISTORY, ORDER KEY & SELECTION HELPERS ---
+
+    private ensureOrderKeys() {
+        let prevKey: string | null = null;
+        for (const s of this.shapes) {
+            if (!s.orderKey || (prevKey && s.orderKey <= prevKey)) {
+                s.orderKey = generateOrderKeyBetween(prevKey, null);
+            }
+            prevKey = s.orderKey;
+        }
+    }
+
+    private sortShapesByOrderKey() {
+        this.shapes.sort((a, b) => {
+            const ka = a.orderKey ?? "";
+            const kb = b.orderKey ?? "";
+            return ka < kb ? -1 : ka > kb ? 1 : 0;
+        });
+    }
+
+    private getNextTopOrderKey(): string {
+        const last = this.shapes[this.shapes.length - 1];
+        return generateOrderKeyBetween(last?.orderKey ?? null, null);
+    }
+
+    private emitReorder(shape: Shapes) {
+        if (!shape.orderKey) return;
+        this.sendMessage(
+            JSON.stringify({
+                type: "reorder-shape",
+                opId: crypto.randomUUID(),
+                payload: {
+                    shapeId: shape.id,
+                    orderKey: shape.orderKey,
+                    expectedVersion: shape.version,
+                },
+            })
+        );
+    }
+
+    private reassignAndSyncOrderKeys() {
+        let prevKey: string | null = null;
+        for (const s of this.shapes) {
+            const nextKey = generateOrderKeyBetween(prevKey, null);
+            if (s.orderKey !== nextKey) {
+                s.orderKey = nextKey;
+                this.emitReorder(s);
+            }
+            prevKey = nextKey;
+        }
+    }
 
     private pushHistory(entry: HistoryEntry) {
         this.undoStack.push(entry);
@@ -853,7 +1067,13 @@ export class CanvasEngine {
 
     private refreshDrawingPreviewWithModifiers(shiftKey: boolean, altKey: boolean) {
         if (this.action !== "drawing" || this.tool === "freedraw") return;
-        const preview = this.buildShape("preview", this.cursorWorldX, this.cursorWorldY, shiftKey, altKey);
+        const preview = this.buildShape(
+            "preview",
+            this.cursorWorldX,
+            this.cursorWorldY,
+            shiftKey,
+            altKey
+        );
         if (!preview) return;
         this.localPreview = preview;
         this.render();
@@ -927,15 +1147,23 @@ export class CanvasEngine {
                 const pasted = this.clipboard.map((s) => {
                     const copy = structuredClone(s);
                     copy.id = crypto.randomUUID();
+                    copy.version = undefined;
+                    copy.orderKey = this.getNextTopOrderKey();
                     translateShape(copy, dx, dy);
+                    this.shapes.push(copy);
                     return copy;
                 });
 
-                this.shapes.push(...pasted);
                 this.selectedIds = new Set(pasted.map((p) => p.id));
                 this.pushHistory({ type: "add", shapes: pasted.map((p) => structuredClone(p)) });
                 for (const p of pasted) {
-                    this.sendMessage(JSON.stringify({ type: "draw", payload: { shape: p } }));
+                    this.sendMessage(
+                        JSON.stringify({
+                            type: "draw",
+                            opId: crypto.randomUUID(),
+                            payload: { shape: p },
+                        })
+                    );
                 }
                 this.switchToSelectionTool();
                 this.notifySelectionChange();
@@ -980,7 +1208,10 @@ export class CanvasEngine {
                     for (const textShape of selectedTexts) {
                         const nextSize = Math.max(
                             MIN_FONT_SIZE,
-                            Math.min(MAX_FONT_SIZE, (textShape.fontSize ?? DEFAULT_FONT_SIZE) + delta)
+                            Math.min(
+                                MAX_FONT_SIZE,
+                                (textShape.fontSize ?? DEFAULT_FONT_SIZE) + delta
+                            )
                         );
                         textShape.fontSize = nextSize;
                         const { width, height } = measureTextBounds(
@@ -992,7 +1223,11 @@ export class CanvasEngine {
                         textShape.height = height;
 
                         this.sendMessage(
-                            JSON.stringify({ type: "update-shape", payload: { shape: textShape } })
+                            JSON.stringify({
+                                type: "update-shape",
+                                opId: crypto.randomUUID(),
+                                payload: { shape: textShape },
+                            })
                         );
                     }
                     this.pushHistory({
@@ -1023,7 +1258,13 @@ export class CanvasEngine {
             const before = selected.map((s) => structuredClone(s));
             for (const s of selected) {
                 translateShape(s, dx, dy);
-                this.sendMessage(JSON.stringify({ type: "update-shape", payload: { shape: s } }));
+                this.sendMessage(
+                    JSON.stringify({
+                        type: "update-shape",
+                        opId: crypto.randomUUID(),
+                        payload: { shape: s },
+                    })
+                );
             }
             this.pushHistory({
                 type: "update",
@@ -1034,7 +1275,11 @@ export class CanvasEngine {
             return;
         }
 
-        if ((e.key === "Delete" || e.key === "Backspace") && this.selectedIds.size > 0 && !this.isReadOnly) {
+        if (
+            (e.key === "Delete" || e.key === "Backspace") &&
+            this.selectedIds.size > 0 &&
+            !this.isReadOnly
+        ) {
             e.preventDefault();
             this.deleteSelected();
         }
@@ -1158,7 +1403,7 @@ export class CanvasEngine {
                 const handle = getResizeHandleAtPosition(
                     world.x,
                     world.y,
-                    selected[0],
+                    selected[0]!,
                     this.viewport.scale
                 );
                 if (handle) {
@@ -1218,7 +1463,6 @@ export class CanvasEngine {
         this.cursorWorldX = world.x;
         this.cursorWorldY = world.y;
 
-        // Broadcast live cursor position to collaborators (throttled)
         const now = Date.now();
         if (now - this.lastCursorEmit >= CURSOR_THROTTLE_MS) {
             this.lastCursorEmit = now;
@@ -1359,7 +1603,11 @@ export class CanvasEngine {
 
                 for (const shapeId of idsToDelete) {
                     this.sendMessage(
-                        JSON.stringify({ type: "delete-shape", payload: { shapeId } })
+                        JSON.stringify({
+                            type: "delete-shape",
+                            opId: crypto.randomUUID(),
+                            payload: { shapeId },
+                        })
                     );
                 }
             }
@@ -1375,7 +1623,11 @@ export class CanvasEngine {
 
                 for (const s of selected) {
                     this.sendMessage(
-                        JSON.stringify({ type: "update-shape", payload: { shape: s } })
+                        JSON.stringify({
+                            type: "update-shape",
+                            opId: crypto.randomUUID(),
+                            payload: { shape: s },
+                        })
                     );
                 }
             }
@@ -1413,7 +1665,13 @@ export class CanvasEngine {
         this.pushHistory({ type: "add", shapes: [structuredClone(shape)] });
         this.sendMessage(JSON.stringify({ type: "clear-preview" }));
         this.render();
-        this.sendMessage(JSON.stringify({ type: "draw", payload: { shape } }));
+        this.sendMessage(
+            JSON.stringify({
+                type: "draw",
+                opId: crypto.randomUUID(),
+                payload: { shape },
+            })
+        );
     };
 
     // --- MODIFIER MATH ---
@@ -1510,8 +1768,9 @@ export class CanvasEngine {
         shiftKey: boolean = false,
         altKey: boolean = false
     ): Shapes | null {
-        const base: BaseShape = {
+        const base = {
             id,
+            ...(id !== "preview" ? { orderKey: this.getNextTopOrderKey() } : {}),
             strokeColor: this.activeStyle.strokeColor,
             backgroundColor: this.activeStyle.backgroundColor,
             fillStyle: this.activeStyle.fillStyle,
@@ -1522,6 +1781,7 @@ export class CanvasEngine {
         };
 
         if (this.tool === "freedraw") {
+            if (this.currentFreedrawPoints.length === 0) return null;
             return {
                 ...base,
                 type: "freedraw",
@@ -1597,7 +1857,7 @@ export class CanvasEngine {
             const handle = getResizeHandleAtPosition(
                 worldX,
                 worldY,
-                selected[0],
+                selected[0]!,
                 this.viewport.scale
             );
             if (handle === "nw" || handle === "se") {
@@ -1667,7 +1927,7 @@ export class CanvasEngine {
             ctx.lineWidth = 1.5 / scale;
 
             if (selected.length === 1) {
-                const { minX, maxX, minY, maxY } = getShapeBounds(selected[0]);
+                const { minX, maxX, minY, maxY } = getShapeBounds(selected[0]!);
                 const left = minX - padding;
                 const top = minY - padding;
                 const boxW = maxX - minX + padding * 2;
@@ -1750,8 +2010,8 @@ export class CanvasEngine {
             ctx.lineJoin = "round";
 
             for (let i = 1; i < this.eraserTrail.length; i++) {
-                const p0 = this.eraserTrail[i - 1];
-                const p1 = this.eraserTrail[i];
+                const p0 = this.eraserTrail[i - 1]!;
+                const p1 = this.eraserTrail[i]!;
                 const age = now - p1.time;
                 const life = Math.max(0, 1 - age / ERASER_TRAIL_LIFETIME_MS);
                 if (life <= 0) continue;
@@ -1958,17 +2218,17 @@ function drawShapeGeometry(
             if (pts.length === 0) break;
 
             ctx.beginPath();
-            ctx.moveTo(pts[0].x, pts[0].y);
+            ctx.moveTo(pts[0]!.x, pts[0]!.y);
 
             if (pts.length === 1) {
-                ctx.lineTo(pts[0].x + 0.1, pts[0].y + 0.1);
+                ctx.lineTo(pts[0]!.x + 0.1, pts[0]!.y + 0.1);
             } else {
                 for (let i = 1; i < pts.length - 1; i++) {
-                    const midX = (pts[i].x + pts[i + 1].x) / 2;
-                    const midY = (pts[i].y + pts[i + 1].y) / 2;
-                    ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+                    const midX = (pts[i]!.x + pts[i + 1]!.x) / 2;
+                    const midY = (pts[i]!.y + pts[i + 1]!.y) / 2;
+                    ctx.quadraticCurveTo(pts[i]!.x, pts[i]!.y, midX, midY);
                 }
-                const last = pts[pts.length - 1];
+                const last = pts[pts.length - 1]!;
                 ctx.lineTo(last.x, last.y);
             }
             ctx.stroke();
