@@ -25,6 +25,9 @@ interface RoomData {
     users: Set<WebSocket>;
     userId: Set<string>;
     clock: NodeJS.Timeout | undefined;
+    revision: number;
+    lastOrderKey: string | null;
+    dbQueue: Promise<void>;
 }
 
 const rooms = new Map<string, RoomData>();
@@ -46,7 +49,21 @@ function formatSceneElement(el: {
     } as Shapes;
 }
 
+function enqueueRoomDbWrite(room: RoomData, task: () => Promise<void>) {
+    room.dbQueue = room.dbQueue
+        .then(task)
+        .catch((err) => {
+            console.error("⚠️ Background DB write failed:", err);
+        });
+}
+
 async function fetchAuthoritativeRoomState(roomId: string) {
+    const existingRoom = rooms.get(roomId);
+    // Wait for any in-flight background writes so reconnect snapshot is 100% up-to-date
+    if (existingRoom) {
+        await existingRoom.dbQueue;
+    }
+
     const [room, elements] = await Promise.all([
         client.room.findUnique({
             where: { id: roomId },
@@ -69,6 +86,15 @@ async function fetchAuthoritativeRoomState(roomId: string) {
         roomRevision: room?.revision ?? 0,
         shapes: elements.map(formatSceneElement),
     };
+}
+
+function broadcastToOthers(room: RoomData, sender: WebSocket, payload: unknown) {
+    const serialized = JSON.stringify(payload);
+    room.users.forEach((clientSocket) => {
+        if (clientSocket !== sender && clientSocket.readyState === WebSocket.OPEN) {
+            clientSocket.send(serialized);
+        }
+    });
 }
 
 function removeSocketFromRoom(
@@ -109,8 +135,14 @@ function removeSocketFromRoom(
     });
 
     if (room.users.size === 0) {
-        rooms.delete(roomId);
-        console.log(`🧹 Vacant Room ${roomId} unmounted cleanly from in-memory tracking.`);
+        // Let any queued DB writes finish before unmounting
+        room.dbQueue.finally(() => {
+            const current = rooms.get(roomId);
+            if (current && current.users.size === 0) {
+                rooms.delete(roomId);
+                console.log(`🧹 Vacant Room ${roomId} unmounted cleanly from in-memory tracking.`);
+            }
+        });
     }
 }
 
@@ -155,9 +187,6 @@ async function startWebSocketServer() {
         let cachedUsername: string | undefined;
         let currentRoomId: string | undefined;
 
-        // Serialize async message processing per socket so DB writes never race
-        let messageQueue = Promise.resolve();
-
         const handleMessage = async (rawMessage: RawData) => {
             try {
                 const rawJson = JSON.parse(rawMessage.toString());
@@ -178,6 +207,49 @@ async function startWebSocketServer() {
 
                 const data = parsed.data;
 
+                // --- FAST PATH: Ephemeral events (zero DB wait, zero queue blocking) ---
+                if (currentRoomId && rooms.has(currentRoomId)) {
+                    const room = rooms.get(currentRoomId)!;
+
+                    if (data.type === "cursor-move") {
+                        broadcastToOthers(room, socket, {
+                            type: "cursor-update",
+                            payload: {
+                                userId,
+                                username: cachedUsername || "Guest",
+                                x: data.payload.x,
+                                y: data.payload.y,
+                            },
+                        });
+                        return;
+                    }
+
+                    if (data.type === "draw-preview") {
+                        broadcastToOthers(room, socket, {
+                            type: "live-preview-update",
+                            payload: { userId, previewShape: data.payload.previewShape },
+                        });
+                        return;
+                    }
+
+                    if (data.type === "clear-preview") {
+                        broadcastToOthers(room, socket, {
+                            type: "clear-live-preview",
+                            payload: { userId },
+                        });
+                        return;
+                    }
+
+                    if (data.type === "shape-moving") {
+                        broadcastToOthers(room, socket, {
+                            type: "shape-updated",
+                            payload: { shape: data.payload.shape },
+                        });
+                        return;
+                    }
+                }
+
+                // --- ROOM LIFECYCLE & SYNC ---
                 if (data.type === "join") {
                     const { roomId, lastKnownRevision } = data.payload;
                     const roomRecord = await client.room.findUnique({
@@ -196,16 +268,23 @@ async function startWebSocketServer() {
                         return;
                     }
 
-                    // Clean up previous room if this socket switched rooms
                     if (currentRoomId && currentRoomId !== roomId) {
                         removeSocketFromRoom(socket, currentRoomId, userId, cachedUsername);
                     }
 
                     if (!rooms.has(roomId)) {
+                        const topElement = await client.sceneElement.findFirst({
+                            where: { roomId, isDeleted: false },
+                            orderBy: { orderKey: "desc" },
+                            select: { orderKey: true },
+                        });
                         rooms.set(roomId, {
                             users: new Set(),
                             userId: new Set(),
                             clock: undefined,
+                            revision: roomRecord.revision,
+                            lastOrderKey: topElement?.orderKey ?? null,
+                            dbQueue: Promise.resolve(),
                         });
                     }
 
@@ -225,10 +304,10 @@ async function startWebSocketServer() {
                     if (!joined) return;
                     currentRoomId = roomId;
 
-                    // Reconnect catch-up: if client is behind, push authoritative snapshot
+                    const activeRoom = rooms.get(roomId)!;
                     if (
                         lastKnownRevision !== undefined &&
-                        lastKnownRevision < roomRecord.revision
+                        lastKnownRevision < activeRoom.revision
                     ) {
                         const state = await fetchAuthoritativeRoomState(roomId);
                         socket.send(
@@ -263,220 +342,149 @@ async function startWebSocketServer() {
                 }
 
                 if (!currentRoomId || !rooms.has(currentRoomId)) return;
-                const room = rooms.get(currentRoomId)!;
+                const roomId = currentRoomId;
+                const room = rooms.get(roomId)!;
+
+                // --- MUTATIONS: Broadcast immediately, persist in batched per-room DB queue ---
 
                 if (data.type === "draw") {
                     const incoming = data.payload.shape;
+                    const orderKey =
+                        incoming.orderKey ?? generateOrderKeyBetween(room.lastOrderKey, null);
+                    if (!room.lastOrderKey || orderKey > room.lastOrderKey) {
+                        room.lastOrderKey = orderKey;
+                    }
 
-                    const result = await client.$transaction(async (tx) => {
-                        const updatedRoom = await tx.room.update({
-                            where: { id: currentRoomId! },
-                            data: { revision: { increment: 1 } },
-                            select: { revision: true },
-                        });
+                    room.revision += 1;
+                    const nextRevision = room.revision;
+                    const nextVersion = (incoming.version ?? 0) + 1;
+                    const shapeToBroadcast: Shapes = {
+                        ...incoming,
+                        orderKey,
+                        version: nextVersion,
+                        isDeleted: false,
+                    };
 
-                        let orderKey = incoming.orderKey;
-                        if (!orderKey) {
-                            const topElement = await tx.sceneElement.findFirst({
-                                where: { roomId: currentRoomId!, isDeleted: false },
-                                orderBy: { orderKey: "desc" },
-                                select: { orderKey: true },
-                            });
-                            orderKey = generateOrderKeyBetween(topElement?.orderKey ?? null, null);
-                        }
-
-                        const existing = await tx.sceneElement.findUnique({
-                            where: {
-                                roomId_elementId: {
-                                    roomId: currentRoomId!,
-                                    elementId: incoming.id,
-                                },
-                            },
-                            select: { version: true },
-                        });
-
-                        const nextVersion = (existing?.version ?? 0) + 1;
-                        const persistedShape: Shapes = {
-                            ...incoming,
-                            orderKey,
-                            version: nextVersion,
-                            isDeleted: false,
-                        };
-
-                        await tx.sceneElement.upsert({
-                            where: {
-                                roomId_elementId: {
-                                    roomId: currentRoomId!,
-                                    elementId: incoming.id,
-                                },
-                            },
-                            create: {
-                                elementId: incoming.id,
-                                roomId: currentRoomId!,
-                                type: incoming.type,
-                                data: persistedShape as unknown as Prisma.InputJsonValue,
-                                orderKey,
-                                version: nextVersion,
-                                revision: updatedRoom.revision,
-                                isDeleted: false,
-                                updatedBy: validUserId,
-                            },
-                            update: {
-                                type: incoming.type,
-                                data: persistedShape as unknown as Prisma.InputJsonValue,
-                                orderKey,
-                                version: nextVersion,
-                                revision: updatedRoom.revision,
-                                isDeleted: false,
-                                updatedBy: validUserId,
-                            },
-                        });
-
-                        return { persistedShape, roomRevision: updatedRoom.revision };
+                    // 1. Instant broadcast (0ms DB wait)
+                    broadcastToOthers(room, socket, {
+                        type: "received",
+                        payload: {
+                            drawing: shapeToBroadcast,
+                            roomRevision: nextRevision,
+                        },
                     });
 
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
+                    // 2. Single batched round-trip to Neon in the background
+                    enqueueRoomDbWrite(room, async () => {
+                        const [updatedRoom, savedElement] = await client.$transaction([
+                            client.room.update({
+                                where: { id: roomId },
+                                data: { revision: { increment: 1 } },
+                                select: { revision: true },
+                            }),
+                            client.sceneElement.upsert({
+                                where: {
+                                    roomId_elementId: {
+                                        roomId,
+                                        elementId: incoming.id,
+                                    },
+                                },
+                                create: {
+                                    elementId: incoming.id,
+                                    roomId,
+                                    type: incoming.type,
+                                    data: shapeToBroadcast as unknown as Prisma.InputJsonValue,
+                                    orderKey,
+                                    version: 1,
+                                    revision: nextRevision,
+                                    isDeleted: false,
+                                    updatedBy: validUserId,
+                                },
+                                update: {
+                                    type: incoming.type,
+                                    data: shapeToBroadcast as unknown as Prisma.InputJsonValue,
+                                    orderKey,
+                                    version: { increment: 1 },
+                                    revision: nextRevision,
+                                    isDeleted: false,
+                                    updatedBy: validUserId,
+                                },
+                                select: { version: true },
+                            }),
+                        ]);
+
+                        if (data.opId && socket.readyState === WebSocket.OPEN) {
+                            socket.send(
                                 JSON.stringify({
-                                    type: "received",
+                                    type: "ack",
                                     payload: {
-                                        drawing: result.persistedShape,
-                                        roomRevision: result.roomRevision,
+                                        opId: data.opId,
+                                        roomRevision: updatedRoom.revision,
+                                        shapeId: incoming.id,
+                                        version: savedElement.version,
                                     },
                                 })
                             );
                         }
                     });
-
-                    if (data.opId && socket.readyState === WebSocket.OPEN) {
-                        socket.send(
-                            JSON.stringify({
-                                type: "ack",
-                                payload: {
-                                    opId: data.opId,
-                                    roomRevision: result.roomRevision,
-                                    shapeId: result.persistedShape.id,
-                                    version: result.persistedShape.version,
-                                },
-                            })
-                        );
-                    }
                     return;
                 }
 
                 if (data.type === "update-shape") {
                     const incoming = data.payload.shape;
+                    room.revision += 1;
+                    const nextRevision = room.revision;
+                    const nextVersion = (incoming.version ?? 0) + 1;
+                    const shapeToBroadcast: Shapes = {
+                        ...incoming,
+                        version: nextVersion,
+                        isDeleted: false,
+                    };
 
-                    const result = await client.$transaction(async (tx) => {
-                        const existing = await tx.sceneElement.findUnique({
-                            where: {
-                                roomId_elementId: {
-                                    roomId: currentRoomId!,
-                                    elementId: incoming.id,
-                                },
-                            },
-                        });
-
-                        if (!existing || existing.isDeleted) {
-                            return { status: "missing" as const };
-                        }
-
-                        // Reject stale writes if server already has a newer version
-                        if (incoming.version !== undefined && existing.version > incoming.version) {
-                            return {
-                                status: "conflict" as const,
-                                authoritative: formatSceneElement(existing),
-                            };
-                        }
-
-                        const updatedRoom = await tx.room.update({
-                            where: { id: currentRoomId! },
-                            data: { revision: { increment: 1 } },
-                            select: { revision: true },
-                        });
-
-                        const nextVersion = existing.version + 1;
-                        const orderKey = incoming.orderKey ?? existing.orderKey;
-                        const persistedShape: Shapes = {
-                            ...incoming,
-                            orderKey,
-                            version: nextVersion,
-                            isDeleted: false,
-                        };
-
-                        await tx.sceneElement.update({
-                            where: { id: existing.id },
-                            data: {
-                                type: incoming.type,
-                                data: persistedShape as unknown as Prisma.InputJsonValue,
-                                orderKey,
-                                version: nextVersion,
-                                revision: updatedRoom.revision,
-                                updatedBy: validUserId,
-                            },
-                        });
-
-                        return {
-                            status: "ok" as const,
-                            persistedShape,
-                            roomRevision: updatedRoom.revision,
-                        };
+                    // 1. Instant broadcast
+                    broadcastToOthers(room, socket, {
+                        type: "shape-updated",
+                        payload: {
+                            shape: shapeToBroadcast,
+                            roomRevision: nextRevision,
+                        },
                     });
 
-                    if (result.status === "conflict") {
-                        // Send authoritative version back so the stale client reconciles
-                        if (socket.readyState === WebSocket.OPEN) {
+                    // 2. Batched DB write
+                    enqueueRoomDbWrite(room, async () => {
+                        const [updatedRoom] = await client.$transaction([
+                            client.room.update({
+                                where: { id: roomId },
+                                data: { revision: { increment: 1 } },
+                                select: { revision: true },
+                            }),
+                            client.sceneElement.updateMany({
+                                where: {
+                                    roomId,
+                                    elementId: incoming.id,
+                                    isDeleted: false,
+                                },
+                                data: {
+                                    type: incoming.type,
+                                    data: shapeToBroadcast as unknown as Prisma.InputJsonValue,
+                                    ...(incoming.orderKey ? { orderKey: incoming.orderKey } : {}),
+                                    version: { increment: 1 },
+                                    revision: nextRevision,
+                                    updatedBy: validUserId,
+                                },
+                            }),
+                        ]);
+
+                        if (data.opId && socket.readyState === WebSocket.OPEN) {
                             socket.send(
                                 JSON.stringify({
-                                    type: "shape-updated",
-                                    payload: { shape: result.authoritative },
-                                })
-                            );
-                        }
-                        return;
-                    }
-
-                    if (result.status !== "ok") return;
-
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
-                                JSON.stringify({
-                                    type: "shape-updated",
+                                    type: "ack",
                                     payload: {
-                                        shape: result.persistedShape,
-                                        roomRevision: result.roomRevision,
+                                        opId: data.opId,
+                                        roomRevision: updatedRoom.revision,
+                                        shapeId: incoming.id,
+                                        version: nextVersion,
                                     },
-                                })
-                            );
-                        }
-                    });
-
-                    if (data.opId && socket.readyState === WebSocket.OPEN) {
-                        socket.send(
-                            JSON.stringify({
-                                type: "ack",
-                                payload: {
-                                    opId: data.opId,
-                                    roomRevision: result.roomRevision,
-                                    shapeId: result.persistedShape.id,
-                                    version: result.persistedShape.version,
-                                },
-                            })
-                        );
-                    }
-                    return;
-                }
-
-                if (data.type === "shape-moving") {
-                    const movingShape = data.payload.shape;
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
-                                JSON.stringify({
-                                    type: "shape-updated",
-                                    payload: { shape: movingShape },
                                 })
                             );
                         }
@@ -486,215 +494,152 @@ async function startWebSocketServer() {
 
                 if (data.type === "reorder-shape") {
                     const { shapeId, orderKey, expectedVersion } = data.payload;
+                    if (!room.lastOrderKey || orderKey > room.lastOrderKey) {
+                        room.lastOrderKey = orderKey;
+                    }
 
-                    const result = await client.$transaction(async (tx) => {
-                        const existing = await tx.sceneElement.findUnique({
-                            where: {
-                                roomId_elementId: {
-                                    roomId: currentRoomId!,
-                                    elementId: shapeId,
-                                },
-                            },
-                        });
+                    room.revision += 1;
+                    const nextRevision = room.revision;
+                    const nextVersion = (expectedVersion ?? 0) + 1;
 
-                        if (!existing || existing.isDeleted) return null;
-                        if (expectedVersion !== undefined && existing.version > expectedVersion) {
-                            return null;
-                        }
-
-                        const updatedRoom = await tx.room.update({
-                            where: { id: currentRoomId! },
-                            data: { revision: { increment: 1 } },
-                            select: { revision: true },
-                        });
-
-                        const nextVersion = existing.version + 1;
-                        const updatedData = {
-                            ...(existing.data as Record<string, unknown>),
+                    // 1. Instant Z-order broadcast (never silently dropped)
+                    broadcastToOthers(room, socket, {
+                        type: "shape-reordered",
+                        payload: {
+                            shapeId,
                             orderKey,
                             version: nextVersion,
-                        };
-
-                        await tx.sceneElement.update({
-                            where: { id: existing.id },
-                            data: {
-                                orderKey,
-                                version: nextVersion,
-                                revision: updatedRoom.revision,
-                                data: updatedData as Prisma.InputJsonValue,
-                                updatedBy: validUserId,
-                            },
-                        });
-
-                        return { nextVersion, roomRevision: updatedRoom.revision };
+                            roomRevision: nextRevision,
+                        },
                     });
 
-                    if (!result) return;
+                    // 2. Batched DB write (http-server overlays el.orderKey on load)
+                    enqueueRoomDbWrite(room, async () => {
+                        const [updatedRoom] = await client.$transaction([
+                            client.room.update({
+                                where: { id: roomId },
+                                data: { revision: { increment: 1 } },
+                                select: { revision: true },
+                            }),
+                            client.sceneElement.updateMany({
+                                where: {
+                                    roomId,
+                                    elementId: shapeId,
+                                    isDeleted: false,
+                                },
+                                data: {
+                                    orderKey,
+                                    version: { increment: 1 },
+                                    revision: nextRevision,
+                                    updatedBy: validUserId,
+                                },
+                            }),
+                        ]);
 
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
+                        if (data.opId && socket.readyState === WebSocket.OPEN) {
+                            socket.send(
                                 JSON.stringify({
-                                    type: "shape-reordered",
+                                    type: "ack",
                                     payload: {
+                                        opId: data.opId,
+                                        roomRevision: updatedRoom.revision,
                                         shapeId,
-                                        orderKey,
-                                        version: result.nextVersion,
-                                        roomRevision: result.roomRevision,
+                                        version: nextVersion,
                                     },
                                 })
                             );
                         }
                     });
-
-                    if (data.opId && socket.readyState === WebSocket.OPEN) {
-                        socket.send(
-                            JSON.stringify({
-                                type: "ack",
-                                payload: {
-                                    opId: data.opId,
-                                    roomRevision: result.roomRevision,
-                                    shapeId,
-                                    version: result.nextVersion,
-                                },
-                            })
-                        );
-                    }
                     return;
                 }
 
                 if (data.type === "delete-shape") {
                     const { shapeId } = data.payload;
+                    room.revision += 1;
+                    const nextRevision = room.revision;
 
-                    const result = await client.$transaction(async (tx) => {
-                        const existing = await tx.sceneElement.findUnique({
-                            where: {
-                                roomId_elementId: {
-                                    roomId: currentRoomId!,
-                                    elementId: shapeId,
-                                },
-                            },
-                            select: { id: true, version: true, isDeleted: true },
-                        });
-
-                        if (!existing || existing.isDeleted) return null;
-
-                        const updatedRoom = await tx.room.update({
-                            where: { id: currentRoomId! },
-                            data: { revision: { increment: 1 } },
-                            select: { revision: true },
-                        });
-
-                        const nextVersion = existing.version + 1;
-                        await tx.sceneElement.update({
-                            where: { id: existing.id },
-                            data: {
-                                isDeleted: true,
-                                version: nextVersion,
-                                revision: updatedRoom.revision,
-                                updatedBy: validUserId,
-                            },
-                        });
-
-                        return { nextVersion, roomRevision: updatedRoom.revision };
+                    // 1. Instant broadcast
+                    broadcastToOthers(room, socket, {
+                        type: "shape-deleted",
+                        payload: {
+                            shapeId,
+                            roomRevision: nextRevision,
+                        },
                     });
 
-                    if (!result) return;
+                    // 2. Batched soft-delete in DB
+                    enqueueRoomDbWrite(room, async () => {
+                        const [updatedRoom] = await client.$transaction([
+                            client.room.update({
+                                where: { id: roomId },
+                                data: { revision: { increment: 1 } },
+                                select: { revision: true },
+                            }),
+                            client.sceneElement.updateMany({
+                                where: {
+                                    roomId,
+                                    elementId: shapeId,
+                                    isDeleted: false,
+                                },
+                                data: {
+                                    isDeleted: true,
+                                    version: { increment: 1 },
+                                    revision: nextRevision,
+                                    updatedBy: validUserId,
+                                },
+                            }),
+                        ]);
 
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
+                        if (data.opId && socket.readyState === WebSocket.OPEN) {
+                            socket.send(
                                 JSON.stringify({
-                                    type: "shape-deleted",
+                                    type: "ack",
                                     payload: {
+                                        opId: data.opId,
+                                        roomRevision: updatedRoom.revision,
                                         shapeId,
-                                        roomRevision: result.roomRevision,
                                     },
                                 })
                             );
                         }
                     });
-
-                    if (data.opId && socket.readyState === WebSocket.OPEN) {
-                        socket.send(
-                            JSON.stringify({
-                                type: "ack",
-                                payload: {
-                                    opId: data.opId,
-                                    roomRevision: result.roomRevision,
-                                    shapeId,
-                                    version: result.nextVersion,
-                                },
-                            })
-                        );
-                    }
                     return;
                 }
 
                 if (data.type === "clear-canvas") {
-                    const roomRevision = await client.$transaction(async (tx) => {
-                        const updatedRoom = await tx.room.update({
-                            where: { id: currentRoomId! },
-                            data: { revision: { increment: 1 } },
-                            select: { revision: true },
-                        });
+                    room.revision += 1;
+                    const nextRevision = room.revision;
 
-                        await tx.sceneElement.updateMany({
-                            where: { roomId: currentRoomId!, isDeleted: false },
-                            data: {
-                                isDeleted: true,
-                                revision: updatedRoom.revision,
-                                updatedBy: validUserId,
-                            },
-                        });
-
-                        return updatedRoom.revision;
+                    broadcastToOthers(room, socket, {
+                        type: "canvas-cleared",
+                        payload: { roomRevision: nextRevision },
                     });
 
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
-                                JSON.stringify({
-                                    type: "canvas-cleared",
-                                    payload: { roomRevision },
-                                })
-                            );
-                        }
-                    });
+                    enqueueRoomDbWrite(room, async () => {
+                        const [updatedRoom] = await client.$transaction([
+                            client.room.update({
+                                where: { id: roomId },
+                                data: { revision: { increment: 1 } },
+                                select: { revision: true },
+                            }),
+                            client.sceneElement.updateMany({
+                                where: { roomId, isDeleted: false },
+                                data: {
+                                    isDeleted: true,
+                                    revision: nextRevision,
+                                    updatedBy: validUserId,
+                                },
+                            }),
+                        ]);
 
-                    if (data.opId && socket.readyState === WebSocket.OPEN) {
-                        socket.send(
-                            JSON.stringify({
-                                type: "ack",
-                                payload: { opId: data.opId, roomRevision },
-                            })
-                        );
-                    }
-                    return;
-                }
-
-                if (data.type === "draw-preview") {
-                    const previewShape = data.payload.previewShape;
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
+                        if (data.opId && socket.readyState === WebSocket.OPEN) {
+                            socket.send(
                                 JSON.stringify({
-                                    type: "live-preview-update",
-                                    payload: { userId, previewShape },
-                                })
-                            );
-                        }
-                    });
-                    return;
-                }
-
-                if (data.type === "clear-preview") {
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
-                                JSON.stringify({
-                                    type: "clear-live-preview",
-                                    payload: { userId },
+                                    type: "ack",
+                                    payload: {
+                                        opId: data.opId,
+                                        roomRevision: updatedRoom.revision,
+                                    },
                                 })
                             );
                         }
@@ -703,35 +648,9 @@ async function startWebSocketServer() {
                 }
 
                 if (data.type === "access-mode-update") {
-                    const newMode = data.payload.accessMode;
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
-                                JSON.stringify({
-                                    type: "access-mode-update",
-                                    payload: { accessMode: newMode },
-                                })
-                            );
-                        }
-                    });
-                    return;
-                }
-
-                if (data.type === "cursor-move") {
-                    room.users.forEach((clientSocket) => {
-                        if (clientSocket !== socket && clientSocket.readyState === WebSocket.OPEN) {
-                            clientSocket.send(
-                                JSON.stringify({
-                                    type: "cursor-update",
-                                    payload: {
-                                        userId,
-                                        username: cachedUsername || "Guest",
-                                        x: data.payload.x,
-                                        y: data.payload.y,
-                                    },
-                                })
-                            );
-                        }
+                    broadcastToOthers(room, socket, {
+                        type: "access-mode-update",
+                        payload: { accessMode: data.payload.accessMode },
                     });
                 }
             } catch (err) {
@@ -748,7 +667,7 @@ async function startWebSocketServer() {
         };
 
         socket.on("message", (rawMessage) => {
-            messageQueue = messageQueue.then(() => handleMessage(rawMessage));
+            void handleMessage(rawMessage);
         });
 
         socket.on("close", () => {

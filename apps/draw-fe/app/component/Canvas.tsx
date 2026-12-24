@@ -306,6 +306,15 @@ export function Canvas({
                 engine.setCollaboratorPreview(null);
             }
 
+            if (data.type === "shape-reordered" && data.payload) {
+                engine.reorderRemoteShape(
+                    data.payload.shapeId,
+                    data.payload.orderKey,
+                    data.payload.version,
+                    data.payload.roomRevision
+                );
+            }
+
             if (data.type === "system") {
                 toast.message(data.message);
             }
