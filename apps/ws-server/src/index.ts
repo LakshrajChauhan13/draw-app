@@ -28,6 +28,7 @@ interface RoomData {
     revision: number;
     lastOrderKey: string | null;
     dbQueue: Promise<void>;
+    userMeta: Map<WebSocket, { userId: string; username: string }>;
 }
 
 const rooms = new Map<string, RoomData>();
@@ -97,6 +98,22 @@ function broadcastToOthers(room: RoomData, sender: WebSocket, payload: unknown) 
     });
 }
 
+function broadcastRoomUsers(room: RoomData) {
+    const unique = new Map<string, { userId: string; username: string }>();
+    room.userMeta.forEach((meta) => {
+        unique.set(meta.userId, meta);
+    });
+    const payload = JSON.stringify({
+        type: "room-users",
+        payload: { users: Array.from(unique.values()) },
+    });
+    room.users.forEach((clientSocket) => {
+        if (clientSocket.readyState === WebSocket.OPEN) {
+            clientSocket.send(payload);
+        }
+    });
+}
+
 function removeSocketFromRoom(
     socket: WebSocket,
     roomId: string,
@@ -108,6 +125,8 @@ function removeSocketFromRoom(
 
     room.users.delete(socket);
     room.userId.delete(userId);
+    room.userMeta.delete(socket);
+    broadcastRoomUsers(room);
 
     room.users.forEach((clientSocket) => {
         if (clientSocket.readyState === WebSocket.OPEN && clientSocket !== socket) {
@@ -219,6 +238,7 @@ async function startWebSocketServer() {
                                 username: cachedUsername || "Guest",
                                 x: data.payload.x,
                                 y: data.payload.y,
+                                viewport: data.payload.viewport,
                             },
                         });
                         return;
@@ -285,6 +305,7 @@ async function startWebSocketServer() {
                             revision: roomRecord.revision,
                             lastOrderKey: topElement?.orderKey ?? null,
                             dbQueue: Promise.resolve(),
+                            userMeta: new Map(),
                         });
                     }
 
@@ -694,6 +715,7 @@ async function handleJoin(
         if (room.users.size < 10) {
             room.users.add(socket);
             room.userId.add(userId);
+            room.userMeta.set(socket, { userId, username });
         } else {
             socket.send(
                 JSON.stringify({
@@ -709,7 +731,7 @@ async function handleJoin(
     socket.send(
         JSON.stringify({
             type: "joined",
-            payload: { roomId },
+            payload: { roomId, selfUserId: userId },
             roomUserCount: room.users.size,
         })
     );
@@ -735,6 +757,7 @@ async function handleJoin(
         room.clock = undefined;
     }
 
+    broadcastRoomUsers(room);
     return true;
 }
 

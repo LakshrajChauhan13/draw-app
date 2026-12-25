@@ -16,20 +16,32 @@ import {
     Point,
     Shapes,
     StrokeStyle,
+    ViewportSync,
 } from "@repo/common/types";
 import { SendMessage } from "react-use-websocket";
 
-export type { FillStyle, Point, Shapes, StrokeStyle };
+export type { FillStyle, Point, Shapes, StrokeStyle, ViewportSync };
 export type CanvasTheme = "dark" | "light";
 
 type EraserTrailPoint = { x: number; y: number; time: number };
 
-interface RemoteCursor {
+export interface RoomParticipant {
     userId: string;
     username: string;
-    x: number;
-    y: number;
     color: string;
+}
+
+interface RemotePresence {
+    userId: string;
+    username: string;
+    color: string;
+    x: number | null;
+    y: number | null;
+    viewport: ViewportSync | null;
+    previewShape: Shapes | null;
+    selectedIds: string[];
+    marqueeBox: BoundingBox | null;
+    eraserTrail: EraserTrailPoint[];
 }
 
 export interface ShapeStyle {
@@ -77,14 +89,15 @@ type HistoryEntry =
 
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 5;
-const MOVE_THROTTLE_MS = 30;
-const CURSOR_THROTTLE_MS = 40;
+const MOVE_THROTTLE_MS = 20;
+const CURSOR_THROTTLE_MS = 25;
+const VIEWPORT_THROTTLE_MS = 30;
 const MAX_HISTORY = 50;
 const DEFAULT_FONT_SIZE = 20;
 const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 200;
 const FONT_STEP = 2;
-const ERASER_TRAIL_LIFETIME_MS = 180;
+const ERASER_TRAIL_LIFETIME_MS = 220;
 const FONT_FAMILY = "ui-sans-serif, system-ui, -apple-system, sans-serif";
 
 const CURSOR_COLORS = [
@@ -98,12 +111,12 @@ const CURSOR_COLORS = [
     "#ec4899",
 ];
 
-function getColorForUser(userId: string): string {
+export function getColorForUser(userId: string): string {
     let hash = 0;
     for (let i = 0; i < userId.length; i++) {
         hash = (hash * 31 + userId.charCodeAt(i)) | 0;
     }
-    return CURSOR_COLORS[Math.abs(hash) % CURSOR_COLORS.length];
+    return CURSOR_COLORS[Math.abs(hash) % CURSOR_COLORS.length]!;
 }
 
 function resolveThemeColor(color: string | undefined, theme: CanvasTheme): string {
@@ -132,19 +145,22 @@ export class CanvasEngine {
     private onToolChange?: (tool: ShapeType) => void;
     private onSelectionChange?: (selected: Shapes[]) => void;
     private onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
+    private onFollowChange?: (userId: string | null) => void;
 
     private activeStyle: ShapeStyle = { ...DEFAULT_SHAPE_STYLE };
     private undoStack: HistoryEntry[] = [];
     private redoStack: HistoryEntry[] = [];
     private clipboard: Shapes[] = [];
 
-    // Viewport, theme, grid, live cursors & HiDPI state
+    // Viewport, theme, grid, live per-user presence & follow mode
     private viewport: Viewport = { offsetX: 0, offsetY: 0, scale: 1 };
     private dpr = 1;
     private theme: CanvasTheme = "dark";
     private showGrid = false;
-    private remoteCursors: Map<string, RemoteCursor> = new Map();
+    private remotePresences: Map<string, RemotePresence> = new Map();
+    private followingUserId: string | null = null;
     private lastCursorEmit = 0;
+    private lastViewportEmit = 0;
 
     // Live cursor world position
     private cursorWorldX = 0;
@@ -182,7 +198,6 @@ export class CanvasEngine {
 
     // Preview & throttling
     private localPreview: Shapes | null = null;
-    private collaboratorPreview: Shapes | null = null;
     private lastMoveEmit = 0;
     private lastPreviewEmit = 0;
 
@@ -199,6 +214,7 @@ export class CanvasEngine {
             onToolChange?: (tool: ShapeType) => void;
             onSelectionChange?: (selected: Shapes[]) => void;
             onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
+            onFollowChange?: (userId: string | null) => void;
         }
     ) {
         const ctx = canvas.getContext("2d");
@@ -221,6 +237,7 @@ export class CanvasEngine {
         this.onToolChange = callbacks?.onToolChange;
         this.onSelectionChange = callbacks?.onSelectionChange;
         this.onHistoryChange = callbacks?.onHistoryChange;
+        this.onFollowChange = callbacks?.onFollowChange;
 
         this.handleResize();
         this.attachListeners();
@@ -262,6 +279,139 @@ export class CanvasEngine {
             if (!validIds.has(id)) this.selectedIds.delete(id);
         }
         this.notifySelectionChange();
+        this.render();
+    }
+
+    public followUser(userId: string | null) {
+        this.followingUserId = userId;
+        this.onFollowChange?.(userId);
+        if (userId) {
+            const target = this.remotePresences.get(userId);
+            if (target?.viewport) {
+                this.applyFollowedViewport(target.viewport);
+            } else if (target && target.x !== null && target.y !== null) {
+                this.viewport.offsetX = window.innerWidth / 2 - target.x * this.viewport.scale;
+                this.viewport.offsetY = window.innerHeight / 2 - target.y * this.viewport.scale;
+                this.render();
+            }
+        }
+    }
+
+    private stopFollowing() {
+        if (this.followingUserId !== null) {
+            this.followingUserId = null;
+            this.onFollowChange?.(null);
+        }
+    }
+
+    private getOrCreatePresence(userId: string, username?: string): RemotePresence {
+        let p = this.remotePresences.get(userId);
+        if (!p) {
+            p = {
+                userId,
+                username: username || "Guest",
+                color: getColorForUser(userId),
+                x: null,
+                y: null,
+                viewport: null,
+                previewShape: null,
+                selectedIds: [],
+                marqueeBox: null,
+                eraserTrail: [],
+            };
+            this.remotePresences.set(userId, p);
+        } else if (username) {
+            p.username = username;
+        }
+        return p;
+    }
+
+    private applyFollowedViewport(vp: ViewportSync) {
+        const clampedScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, vp.scale));
+        this.viewport.scale = clampedScale;
+        this.viewport.offsetX = window.innerWidth / 2 - vp.centerX * clampedScale;
+        this.viewport.offsetY = window.innerHeight / 2 - vp.centerY * clampedScale;
+        this.onZoomChange?.(clampedScale);
+        this.render();
+    }
+
+    public updateRemoteCursor(
+        userId: string,
+        username: string,
+        x: number,
+        y: number,
+        viewport?: ViewportSync
+    ) {
+        const presence = this.getOrCreatePresence(userId, username);
+        presence.x = x;
+        presence.y = y;
+        if (viewport) {
+            presence.viewport = viewport;
+        }
+
+        if (this.followingUserId === userId) {
+            if (presence.viewport) {
+                this.applyFollowedViewport(presence.viewport);
+                return;
+            }
+            this.viewport.offsetX = window.innerWidth / 2 - x * this.viewport.scale;
+            this.viewport.offsetY = window.innerHeight / 2 - y * this.viewport.scale;
+        }
+
+        this.render();
+    }
+
+    public updateRemotePresence(payload: {
+        userId: string;
+        username?: string;
+        selectedIds?: string[];
+        marqueeBox?: BoundingBox | null;
+        eraserPoint?: Point | null;
+        viewport?: ViewportSync;
+    }) {
+        const presence = this.getOrCreatePresence(payload.userId, payload.username);
+
+        if (payload.selectedIds !== undefined) {
+            presence.selectedIds = payload.selectedIds;
+        }
+        if (payload.marqueeBox !== undefined) {
+            presence.marqueeBox = payload.marqueeBox;
+        }
+        if (payload.eraserPoint !== undefined) {
+            if (payload.eraserPoint === null) {
+                presence.eraserTrail = [];
+            } else {
+                presence.eraserTrail.push({
+                    x: payload.eraserPoint.x,
+                    y: payload.eraserPoint.y,
+                    time: performance.now(),
+                });
+                this.startEraserTrailLoop();
+            }
+        }
+        if (payload.viewport) {
+            presence.viewport = payload.viewport;
+            if (this.followingUserId === payload.userId) {
+                this.applyFollowedViewport(payload.viewport);
+                return;
+            }
+        }
+
+        this.render();
+    }
+
+    public removeRemoteCursor(userId: string) {
+        if (this.remotePresences.delete(userId)) {
+            if (this.followingUserId === userId) {
+                this.stopFollowing();
+            }
+            this.render();
+        }
+    }
+
+    public setCollaboratorPreview(shape: Shapes | null, userId: string = "remote") {
+        const presence = this.getOrCreatePresence(userId);
+        presence.previewShape = shape;
         this.render();
     }
 
@@ -324,23 +474,6 @@ export class CanvasEngine {
         this.switchToSelectionTool();
         this.notifySelectionChange();
         this.render();
-    }
-
-    public updateRemoteCursor(userId: string, username: string, x: number, y: number) {
-        this.remoteCursors.set(userId, {
-            userId,
-            username,
-            x,
-            y,
-            color: getColorForUser(userId),
-        });
-        this.render();
-    }
-
-    public removeRemoteCursor(userId: string) {
-        if (this.remoteCursors.delete(userId)) {
-            this.render();
-        }
     }
 
     public updateStyle(patch: Partial<ShapeStyle>) {
@@ -817,20 +950,18 @@ export class CanvasEngine {
         this.render();
     }
 
-    public setCollaboratorPreview(shape: Shapes | null) {
-        this.collaboratorPreview = shape;
-        this.render();
-    }
-
     public zoomIn() {
+        this.stopFollowing();
         this.zoomAtPoint(window.innerWidth / 2, window.innerHeight / 2, this.viewport.scale * 1.15);
     }
 
     public zoomOut() {
+        this.stopFollowing();
         this.zoomAtPoint(window.innerWidth / 2, window.innerHeight / 2, this.viewport.scale / 1.15);
     }
 
     public resetZoom() {
+        this.stopFollowing();
         this.zoomAtPoint(window.innerWidth / 2, window.innerHeight / 2, 1);
     }
 
@@ -849,7 +980,37 @@ export class CanvasEngine {
         }
     }
 
-    // --- HISTORY, ORDER KEY & SELECTION HELPERS ---
+    // --- PRESENCE, HISTORY, ORDER KEY & SELECTION HELPERS ---
+
+    private getViewportSync(): ViewportSync {
+        return {
+            centerX: (window.innerWidth / 2 - this.viewport.offsetX) / this.viewport.scale,
+            centerY: (window.innerHeight / 2 - this.viewport.offsetY) / this.viewport.scale,
+            scale: this.viewport.scale,
+        };
+    }
+
+    private emitPresence(payload: {
+        selectedIds?: string[];
+        marqueeBox?: BoundingBox | null;
+        eraserPoint?: Point | null;
+        viewport?: ViewportSync;
+    }) {
+        this.sendMessage(
+            JSON.stringify({
+                type: "presence-update",
+                payload,
+            })
+        );
+    }
+
+    private emitThrottledViewport() {
+        const now = Date.now();
+        if (now - this.lastViewportEmit >= VIEWPORT_THROTTLE_MS) {
+            this.lastViewportEmit = now;
+            this.emitPresence({ viewport: this.getViewportSync() });
+        }
+    }
 
     private ensureOrderKeys() {
         let prevKey: string | null = null;
@@ -915,7 +1076,9 @@ export class CanvasEngine {
     }
 
     private notifySelectionChange() {
-        this.onSelectionChange?.(this.getSelectedShapes().map((s) => ({ ...s })));
+        const selected = this.getSelectedShapes();
+        this.onSelectionChange?.(selected.map((s) => ({ ...s })));
+        this.emitPresence({ selectedIds: selected.map((s) => s.id) });
     }
 
     private clearSelection() {
@@ -980,6 +1143,7 @@ export class CanvasEngine {
         this.viewport.offsetY = screenY - worldY * newScale;
 
         this.onZoomChange?.(newScale);
+        this.emitThrottledViewport();
         this.render();
     }
 
@@ -1011,6 +1175,7 @@ export class CanvasEngine {
 
     private onWheel = (e: WheelEvent) => {
         e.preventDefault();
+        this.stopFollowing();
 
         if (e.ctrlKey || e.metaKey) {
             const rect = this.canvas.getBoundingClientRect();
@@ -1021,6 +1186,7 @@ export class CanvasEngine {
         } else {
             this.viewport.offsetX -= e.deltaX;
             this.viewport.offsetY -= e.deltaY;
+            this.emitThrottledViewport();
             this.render();
         }
     };
@@ -1041,6 +1207,7 @@ export class CanvasEngine {
         } else if (this.action === "erasing") {
             this.erasingIds.clear();
             this.eraserTrail = [];
+            this.emitPresence({ eraserPoint: null });
         } else if (this.action === "moving" || this.action === "resizing") {
             for (const [id, snapshot] of this.actionSnapshot.entries()) {
                 const idx = this.shapes.findIndex((s) => s.id === id);
@@ -1055,6 +1222,7 @@ export class CanvasEngine {
             this.activeHandle = null;
         } else if (this.action === "marquee") {
             this.marqueeBox = null;
+            this.emitPresence({ marqueeBox: null });
         }
 
         this.clicked = false;
@@ -1105,6 +1273,7 @@ export class CanvasEngine {
 
         if (e.key === "Escape") {
             e.preventDefault();
+            this.stopFollowing();
             if (this.action !== "none") {
                 this.cancelCurrentAction();
             } else {
@@ -1344,6 +1513,7 @@ export class CanvasEngine {
 
         if (this.tool === "hand" || this.isSpacePressed || e.button === 1) {
             e.preventDefault();
+            this.stopFollowing();
             this.clicked = true;
             this.action = "panning";
             this.canvas.style.cursor = "grabbing";
@@ -1387,6 +1557,7 @@ export class CanvasEngine {
             this.erasingIds.clear();
             this.eraserTrail = [{ x: world.x, y: world.y, time: performance.now() }];
             this.startEraserTrailLoop();
+            this.emitPresence({ eraserPoint: { x: world.x, y: world.y } });
 
             const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
             if (hit) {
@@ -1446,6 +1617,7 @@ export class CanvasEngine {
                 minY: world.y,
                 maxY: world.y,
             };
+            this.emitPresence({ marqueeBox: this.marqueeBox, selectedIds: [] });
             this.render();
             return;
         }
@@ -1469,7 +1641,11 @@ export class CanvasEngine {
             this.sendMessage(
                 JSON.stringify({
                     type: "cursor-move",
-                    payload: { x: world.x, y: world.y },
+                    payload: {
+                        x: world.x,
+                        y: world.y,
+                        viewport: this.getViewportSync(),
+                    },
                 })
             );
         }
@@ -1482,6 +1658,7 @@ export class CanvasEngine {
 
             this.viewport.offsetX += dx;
             this.viewport.offsetY += dy;
+            this.emitThrottledViewport();
             this.render();
             return;
         }
@@ -1496,6 +1673,7 @@ export class CanvasEngine {
         if (this.action === "erasing") {
             this.eraserTrail.push({ x: world.x, y: world.y, time: performance.now() });
             this.startEraserTrailLoop();
+            this.emitPresence({ eraserPoint: { x: world.x, y: world.y } });
 
             const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
             if (hit && !this.erasingIds.has(hit.id)) {
@@ -1519,6 +1697,10 @@ export class CanvasEngine {
                 }
             }
             this.selectedIds = matched;
+            this.emitPresence({
+                marqueeBox: this.marqueeBox,
+                selectedIds: Array.from(matched),
+            });
             this.render();
             return;
         }
@@ -1583,6 +1765,10 @@ export class CanvasEngine {
         if (this.action === "marquee") {
             this.action = "none";
             this.marqueeBox = null;
+            this.emitPresence({
+                marqueeBox: null,
+                selectedIds: Array.from(this.selectedIds),
+            });
             this.notifySelectionChange();
             this.render();
             return;
@@ -1590,6 +1776,7 @@ export class CanvasEngine {
 
         if (this.action === "erasing") {
             this.action = "none";
+            this.emitPresence({ eraserPoint: null });
             if (this.erasingIds.size > 0) {
                 const removed = this.shapes
                     .filter((s) => this.erasingIds.has(s.id))
@@ -1731,9 +1918,20 @@ export class CanvasEngine {
             this.eraserTrail = this.eraserTrail.filter(
                 (pt) => now - pt.time < ERASER_TRAIL_LIFETIME_MS
             );
+
+            let hasRemoteTrail = false;
+            for (const p of this.remotePresences.values()) {
+                if (p.eraserTrail.length > 0) {
+                    p.eraserTrail = p.eraserTrail.filter(
+                        (pt) => now - pt.time < ERASER_TRAIL_LIFETIME_MS
+                    );
+                    if (p.eraserTrail.length > 0) hasRemoteTrail = true;
+                }
+            }
+
             this.render();
 
-            if (this.eraserTrail.length > 0 || this.action === "erasing") {
+            if (this.eraserTrail.length > 0 || hasRemoteTrail || this.action === "erasing") {
                 this.eraserRafId = requestAnimationFrame(tick);
             } else {
                 this.eraserRafId = null;
@@ -1883,30 +2081,64 @@ export class CanvasEngine {
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-        ctx.fillStyle = this.theme === "dark" ? "#000000" : "#f8fafc";
+        // Lighter charcoal canvas (Excalidraw dark mode #121212) so grid & shapes pop clearly
+        ctx.fillStyle = this.theme === "dark" ? "#121212" : "#f8fafc";
         ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
 
         ctx.setTransform(scale * dpr, 0, 0, scale * dpr, offsetX * dpr, offsetY * dpr);
 
-        // Infinite zoom-aware dot grid
-        if (this.showGrid && scale >= 0.3) {
-            const gridSize = 24;
+        // Excalidraw-style infinite line grid (20px minor cells, 100px major lines)
+        if (this.showGrid) {
+            const minorStep = 20;
+            const majorStep = 100;
             const worldLeft = -offsetX / scale;
             const worldTop = -offsetY / scale;
             const worldRight = worldLeft + window.innerWidth / scale;
             const worldBottom = worldTop + window.innerHeight / scale;
 
-            const startX = Math.floor(worldLeft / gridSize) * gridSize;
-            const startY = Math.floor(worldTop / gridSize) * gridSize;
-            const dotSize = 1.5 / scale;
+            ctx.save();
+            ctx.lineWidth = 1 / scale;
 
-            ctx.fillStyle =
-                this.theme === "dark" ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.16)";
-            for (let gx = startX; gx <= worldRight; gx += gridSize) {
-                for (let gy = startY; gy <= worldBottom; gy += gridSize) {
-                    ctx.fillRect(gx - dotSize / 2, gy - dotSize / 2, dotSize, dotSize);
+            if (scale >= 0.35) {
+                const startX = Math.floor(worldLeft / minorStep) * minorStep;
+                const startY = Math.floor(worldTop / minorStep) * minorStep;
+
+                ctx.beginPath();
+                for (let gx = startX; gx <= worldRight; gx += minorStep) {
+                    if (Math.round(gx) % majorStep === 0) continue;
+                    ctx.moveTo(gx, worldTop);
+                    ctx.lineTo(gx, worldBottom);
                 }
+                for (let gy = startY; gy <= worldBottom; gy += minorStep) {
+                    if (Math.round(gy) % majorStep === 0) continue;
+                    ctx.moveTo(worldLeft, gy);
+                    ctx.lineTo(worldRight, gy);
+                }
+                ctx.strokeStyle =
+                    this.theme === "dark"
+                        ? "rgba(255, 255, 255, 0.08)"
+                        : "rgba(15, 23, 42, 0.09)";
+                ctx.stroke();
             }
+
+            const majorStartX = Math.floor(worldLeft / majorStep) * majorStep;
+            const majorStartY = Math.floor(worldTop / majorStep) * majorStep;
+
+            ctx.beginPath();
+            for (let gx = majorStartX; gx <= worldRight; gx += majorStep) {
+                ctx.moveTo(gx, worldTop);
+                ctx.lineTo(gx, worldBottom);
+            }
+            for (let gy = majorStartY; gy <= worldBottom; gy += majorStep) {
+                ctx.moveTo(worldLeft, gy);
+                ctx.lineTo(worldRight, gy);
+            }
+            ctx.strokeStyle =
+                this.theme === "dark"
+                    ? "rgba(255, 255, 255, 0.18)"
+                    : "rgba(15, 23, 42, 0.2)";
+            ctx.stroke();
+            ctx.restore();
         }
 
         // Committed shapes
@@ -1916,10 +2148,57 @@ export class CanvasEngine {
             drawShape(ctx, shape, isMarkedForErase, this.theme);
         }
 
-        // Selection box
+        // Styled live previews (real colors, fill, width, style — no dashed placeholder)
+        if (this.localPreview) {
+            drawShape(ctx, this.localPreview, false, this.theme);
+        }
+        for (const presence of this.remotePresences.values()) {
+            if (presence.previewShape) {
+                drawShape(ctx, presence.previewShape, false, this.theme);
+            }
+        }
+
+        // Remote collaborator selections & live marquee boxes
+        const padding = SELECTION_PADDING / scale;
+        for (const presence of this.remotePresences.values()) {
+            if (presence.selectedIds.length > 0) {
+                const remoteSelected = this.shapes.filter((s) =>
+                    presence.selectedIds.includes(s.id)
+                );
+                if (remoteSelected.length > 0) {
+                    ctx.save();
+                    ctx.strokeStyle = presence.color;
+                    ctx.lineWidth = 1.5 / scale;
+                    for (const s of remoteSelected) {
+                        const b = getShapeBounds(s);
+                        ctx.strokeRect(
+                            b.minX - padding,
+                            b.minY - padding,
+                            b.maxX - b.minX + padding * 2,
+                            b.maxY - b.minY + padding * 2
+                        );
+                    }
+                    ctx.restore();
+                }
+            }
+
+            if (presence.marqueeBox) {
+                const { minX, maxX, minY, maxY } = presence.marqueeBox;
+                ctx.save();
+                ctx.fillStyle = presence.color;
+                ctx.globalAlpha = 0.12;
+                ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
+                ctx.globalAlpha = 0.8;
+                ctx.strokeStyle = presence.color;
+                ctx.lineWidth = 1.2 / scale;
+                ctx.strokeRect(minX, minY, maxX - minX, maxY - minY);
+                ctx.restore();
+            }
+        }
+
+        // Local selection box
         const selected = this.getSelectedShapes().filter((s) => s.id !== this.editingTextId);
         if (selected.length > 0) {
-            const padding = SELECTION_PADDING / scale;
             const handleSize = HANDLE_SIZE / scale;
 
             ctx.save();
@@ -1975,7 +2254,7 @@ export class CanvasEngine {
             ctx.restore();
         }
 
-        // Marquee drag box
+        // Local marquee drag box
         if (this.marqueeBox) {
             ctx.save();
             const { minX, maxX, minY, maxY } = this.marqueeBox;
@@ -1987,82 +2266,89 @@ export class CanvasEngine {
             ctx.restore();
         }
 
-        // Live preview
-        const preview = this.localPreview || this.collaboratorPreview;
-        if (preview) {
-            if (preview.type === "freedraw") {
-                drawShape(ctx, preview, false, this.theme);
-            } else {
-                ctx.save();
-                ctx.strokeStyle = "rgba(59, 130, 246, 0.85)";
-                ctx.lineWidth = 1.5 / scale;
-                ctx.setLineDash([6 / scale, 6 / scale]);
-                drawShapeGeometry(ctx, preview, false, 1, 1, "rgba(59, 130, 246, 0.85)");
-                ctx.restore();
+        // Local + Remote fading eraser trails
+        const now = performance.now();
+        this.drawEraserTrail(ctx, this.eraserTrail, now, scale);
+        for (const presence of this.remotePresences.values()) {
+            if (presence.eraserTrail.length > 1) {
+                this.drawEraserTrail(ctx, presence.eraserTrail, now, scale);
             }
         }
 
-        // Eraser trail
-        if (this.eraserTrail.length > 1) {
-            const now = performance.now();
-            ctx.save();
-            ctx.lineCap = "round";
-            ctx.lineJoin = "round";
-
-            for (let i = 1; i < this.eraserTrail.length; i++) {
-                const p0 = this.eraserTrail[i - 1]!;
-                const p1 = this.eraserTrail[i]!;
-                const age = now - p1.time;
-                const life = Math.max(0, 1 - age / ERASER_TRAIL_LIFETIME_MS);
-                if (life <= 0) continue;
-
-                const progress = i / this.eraserTrail.length;
-                ctx.beginPath();
-                ctx.moveTo(p0.x, p0.y);
-                ctx.lineTo(p1.x, p1.y);
-                ctx.strokeStyle =
-                    this.theme === "dark"
-                        ? `rgba(200, 200, 210, ${(life * 0.45).toFixed(3)})`
-                        : `rgba(100, 116, 139, ${(life * 0.45).toFixed(3)})`;
-                ctx.lineWidth = (2 + progress * 10) / scale;
-                ctx.stroke();
-            }
-            ctx.restore();
-        }
-
-        // Live collaborator cursors
-        for (const cursor of this.remoteCursors.values()) {
+        // Bigger, polished Excalidraw-style collaborator cursors
+        for (const cursor of this.remotePresences.values()) {
+            if (cursor.x === null || cursor.y === null) continue;
             ctx.save();
             ctx.translate(cursor.x, cursor.y);
             ctx.scale(1 / scale, 1 / scale);
 
+            ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+            ctx.shadowBlur = 6;
+            ctx.shadowOffsetY = 2;
+
+            // Larger sleek pointer arrow (22px tall)
             ctx.beginPath();
             ctx.moveTo(0, 0);
-            ctx.lineTo(0, 16);
-            ctx.lineTo(4.5, 12.5);
-            ctx.lineTo(11, 12.5);
+            ctx.lineTo(0, 22);
+            ctx.lineTo(6.2, 16.8);
+            ctx.lineTo(15, 16.8);
             ctx.closePath();
             ctx.fillStyle = cursor.color;
             ctx.fill();
-            ctx.strokeStyle = this.theme === "dark" ? "#000000" : "#ffffff";
-            ctx.lineWidth = 1.2;
+            ctx.strokeStyle = this.theme === "dark" ? "#121212" : "#ffffff";
+            ctx.lineWidth = 1.6;
             ctx.stroke();
 
-            ctx.font = `500 11px ${FONT_FAMILY}`;
-            const labelW = ctx.measureText(cursor.username).width + 12;
-            const labelH = 20;
+            // Name pill badge
+            ctx.font = `600 12px ${FONT_FAMILY}`;
+            const textW = ctx.measureText(cursor.username).width;
+            const labelW = textW + 16;
+            const labelH = 24;
             ctx.fillStyle = cursor.color;
             ctx.beginPath();
-            ctx.roundRect(10, 14, labelW, labelH, 6);
+            ctx.roundRect(14, 18, labelW, labelH, 12);
             ctx.fill();
 
+            ctx.shadowColor = "transparent";
             ctx.fillStyle = "#ffffff";
             ctx.textBaseline = "middle";
-            ctx.fillText(cursor.username, 16, 24);
+            ctx.fillText(cursor.username, 22, 30);
             ctx.restore();
         }
 
         ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+
+    private drawEraserTrail(
+        ctx: CanvasRenderingContext2D,
+        trail: EraserTrailPoint[],
+        now: number,
+        scale: number
+    ) {
+        if (trail.length < 2) return;
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+
+        for (let i = 1; i < trail.length; i++) {
+            const p0 = trail[i - 1]!;
+            const p1 = trail[i]!;
+            const age = now - p1.time;
+            const life = Math.max(0, 1 - age / ERASER_TRAIL_LIFETIME_MS);
+            if (life <= 0) continue;
+
+            const progress = i / trail.length;
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.strokeStyle =
+                this.theme === "dark"
+                    ? `rgba(210, 210, 220, ${(life * 0.45).toFixed(3)})`
+                    : `rgba(100, 116, 139, ${(life * 0.45).toFixed(3)})`;
+            ctx.lineWidth = (2 + progress * 10) / scale;
+            ctx.stroke();
+        }
+        ctx.restore();
     }
 }
 

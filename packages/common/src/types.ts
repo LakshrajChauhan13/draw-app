@@ -63,6 +63,19 @@ export const pointSchema = z.object({
     y: finiteNumber
 });
 
+export const viewportSyncSchema = z.object({
+    centerX: finiteNumber,
+    centerY: finiteNumber,
+    scale: finiteNumber.min(0.05).max(10)
+});
+
+export const marqueeBoxSchema = z.object({
+    minX: finiteNumber,
+    maxX: finiteNumber,
+    minY: finiteNumber,
+    maxY: finiteNumber
+});
+
 const baseElementSchema = z.object({
     id: z.string().min(1).max(128),
     // Durability & sync metadata (optional so legacy stored shapes remain valid)
@@ -228,7 +241,17 @@ export const wsClientMessageSchema = z.discriminatedUnion("type", [
         type: z.literal("cursor-move"),
         payload: z.object({
             x: finiteNumber,
-            y: finiteNumber
+            y: finiteNumber,
+            viewport: viewportSyncSchema.optional()
+        })
+    }),
+    z.object({
+        type: z.literal("presence-update"),
+        payload: z.object({
+            selectedIds: z.array(z.string().max(128)).max(500).optional(),
+            marqueeBox: marqueeBoxSchema.nullable().optional(),
+            eraserPoint: pointSchema.nullable().optional(),
+            viewport: viewportSyncSchema.optional()
         })
     }),
     z.object({
@@ -319,7 +342,28 @@ export const wsServerMessageSchema = z.discriminatedUnion("type", [
             userId: z.string(),
             username: z.string(),
             x: finiteNumber,
-            y: finiteNumber
+            y: finiteNumber,
+            viewport: viewportSyncSchema.optional()
+        })
+    }),
+    z.object({
+        type: z.literal("presence-update"),
+        payload: z.object({
+            userId: z.string(),
+            username: z.string(),
+            selectedIds: z.array(z.string()).optional(),
+            marqueeBox: marqueeBoxSchema.nullable().optional(),
+            eraserPoint: pointSchema.nullable().optional(),
+            viewport: viewportSyncSchema.optional()
+        })
+    }),
+    z.object({
+        type: z.literal("room-users"),
+        payload: z.object({
+            users: z.array(z.object({
+                userId: z.string(),
+                username: z.string()
+            }))
         })
     }),
     z.object({
@@ -362,6 +406,7 @@ export type Shapes = z.infer<typeof shapeSchema>;
 export type SceneDocument = z.infer<typeof sceneDocumentSchema>;
 export type WSClientMessage = z.infer<typeof wsClientMessageSchema>;
 export type WSServerMessage = z.infer<typeof wsServerMessageSchema>;
+export type ViewportSync = z.infer<typeof viewportSyncSchema>;
 
 // --- COLLATION-SAFE FRACTIONAL Z-ORDER KEYS (lowercase a-z only) ---
 const ORDER_ALPHABET = "abcdefghijklmnopqrstuvwxyz";

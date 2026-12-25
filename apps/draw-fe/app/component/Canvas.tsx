@@ -7,6 +7,8 @@ import {
     Shapes,
     ShapeStyle,
     TextEditRequest,
+    getColorForUser, 
+    RoomParticipant,
 } from "@/draw";
 import { useEffect, useRef, useState } from "react";
 import { ReadyState, SendMessage } from "react-use-websocket";
@@ -48,6 +50,7 @@ import {
     Type,
     Undo2,
     Upload,
+    Eye
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { AlertDialogNew } from "./AlertDialogNew";
@@ -110,6 +113,9 @@ export function Canvas({
     const [localAccessMode, setLocalAccessMode] = useState<AccessMode>(accessMode);
     const [theme, setTheme] = useState<CanvasTheme>("dark");
     const [showGrid, setShowGrid] = useState<boolean>(false);
+    const [selfUserId, setSelfUserId] = useState<string | null>(null);
+    const [participants, setParticipants] = useState<RoomParticipant[]>([]);
+    const [followingUserId, setFollowingUserId] = useState<string | null>(null);
 
     // Properties panel + undo/redo state
     const [activeStyle, setActiveStyle] = useState<ShapeStyle>(DEFAULT_SHAPE_STYLE);
@@ -165,6 +171,7 @@ export function Canvas({
                     setTextEdit(req);
                     setTextValue(req.initialText);
                 },
+                onFollowChange: (uid) => setFollowingUserId(uid),
                 onToolChange: (tool) => setCurrentTool(tool),
                 onSelectionChange: (selected) => setSelectedShapes(selected),
                 onHistoryChange: (u, r) => {
@@ -290,7 +297,8 @@ export function Canvas({
                     data.payload.userId,
                     data.payload.username,
                     data.payload.x,
-                    data.payload.y
+                    data.payload.y,
+                    data.payload.viewport
                 );
             }
 
@@ -299,11 +307,11 @@ export function Canvas({
             }
 
             if (data.type === "live-preview-update" && data.payload.previewShape) {
-                engine.setCollaboratorPreview(data.payload.previewShape);
+                engine.setCollaboratorPreview(data.payload.previewShape, data.payload.userId);
             }
 
             if (data.type === "clear-live-preview") {
-                engine.setCollaboratorPreview(null);
+                engine.setCollaboratorPreview(null, data.payload?.userId);
             }
 
             if (data.type === "shape-reordered" && data.payload) {
@@ -313,6 +321,23 @@ export function Canvas({
                     data.payload.version,
                     data.payload.roomRevision
                 );
+            }
+            
+            if (data.type === "joined" && data.payload?.selfUserId) {
+                setSelfUserId(data.payload.selfUserId);
+            }
+            
+            if (data.type === "room-users" && Array.isArray(data.payload?.users)) {
+                setParticipants(
+                    data.payload.users.map((u: { userId: string; username: string }) => ({
+                        ...u,
+                        color: getColorForUser(u.userId),
+                    }))
+                );
+            }
+
+            if (data.type === "presence-update" && data.payload) {
+                engine.updateRemotePresence(data.payload);
             }
 
             if (data.type === "system") {
@@ -471,6 +496,23 @@ export function Canvas({
         <div className="relative w-screen h-[100dvh] overflow-hidden select-none">
             <canvas ref={canvasRef} className="block w-full h-full touch-none" />
 
+            {followingUserId && (() => {
+                const leader = participants.find((p) => p.userId === followingUserId);
+                if (!leader) return null;
+                return (
+                    <button
+                        type="button"
+                        onClick={() => engineRef.current?.followUser(null)}
+                        style={{ borderColor: leader.color }}
+                        className="absolute top-14 sm:top-16 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-3 py-1 rounded-full bg-neutral-900/95 border text-xs font-mono text-neutral-100 shadow-lg cursor-pointer hover:bg-neutral-800 whitespace-nowrap"
+                    >
+                        <Eye className="w-3.5 h-3.5" style={{ color: leader.color }} />
+                        <span>Following {leader.username}</span>
+                        <span className="text-neutral-400 hidden sm:inline">· Click or Esc to stop</span>
+                    </button>
+                );
+            })()}
+
             {/* Seamless Inline Text Editor */}
             {textEdit && (
                 <textarea
@@ -587,6 +629,42 @@ export function Canvas({
 
             {/* Top-right Access Mode Badge */}
             <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-50 flex gap-2">
+                {participants.length > 0 && (
+                    <div className="flex items-center -space-x-1.5 mr-1">
+                        {participants.map((p) => {
+                            const isSelf = p.userId === selfUserId;
+                            const isFollowing = followingUserId === p.userId;
+                            return (
+                                <button
+                                    key={p.userId}
+                                    type="button"
+                                    disabled={isSelf}
+                                    onClick={() =>
+                                        engineRef.current?.followUser(isFollowing ? null : p.userId)
+                                    }
+                                    style={{ backgroundColor: p.color }}
+                                    className={`h-8 w-8 rounded-full text-xs font-bold text-white flex items-center justify-center border-2 transition-transform ${
+                                        isSelf
+                                            ? "border-neutral-400 cursor-default opacity-90"
+                                            : isFollowing
+                                            ? "border-white ring-2 ring-blue-500 scale-110 z-10 cursor-pointer"
+                                            : "border-neutral-950 hover:scale-110 cursor-pointer"
+                                    }`}
+                                    title={
+                                        isSelf
+                                            ? `${p.username} (You)`
+                                            : isFollowing
+                                            ? `Stop following ${p.username}`
+                                            : `Follow ${p.username}`
+                                    }
+                                >
+                                    {p.username.slice(0, 2).toUpperCase()}
+                                </button>
+                            );
+                        })}
+                    </div>
+                )}
+                
                 {admin ? (
                     <DropdownMenu>
                         <DropdownMenuTrigger
