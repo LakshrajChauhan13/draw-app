@@ -21,6 +21,22 @@ function authenticateUser(token: string): string | null {
     }
 }
 
+const ADJECTIVES = [
+    "Velvety", "Calm", "Swift", "Misty", "Bright", "Clever", "Gentle", "Bold",
+    "Cosmic", "Nimble", "Sunny", "Silver", "Warm", "Crisp", "Lively", "Steady",
+];
+
+const ANIMALS = [
+    "Wildcat", "Echidna", "Falcon", "Otter", "Panda", "Fox", "Dolphin", "Lynx",
+    "Koala", "Robin", "Badger", "Heron", "Ocelot", "Puffin", "Gecko", "Wolf",
+];
+
+function generateGuestName(): string {
+    const adj = ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)]!;
+    const animal = ANIMALS[Math.floor(Math.random() * ANIMALS.length)]!;
+    return `${adj} ${animal}`;
+}
+
 interface RoomData {
     users: Set<WebSocket>;
     userId: Set<string>;
@@ -212,6 +228,7 @@ async function startWebSocketServer() {
                 const parsed = wsClientMessageSchema.safeParse(rawJson);
 
                 if (!parsed.success) {
+                    console.warn("❌ Rejected WS message:", rawJson?.type, parsed.error.flatten());
                     if (socket.readyState === WebSocket.OPEN) {
                         socket.send(
                             JSON.stringify({
@@ -239,6 +256,18 @@ async function startWebSocketServer() {
                                 x: data.payload.x,
                                 y: data.payload.y,
                                 viewport: data.payload.viewport,
+                            },
+                        });
+                        return;
+                    }
+
+                    if (data.type === "presence-update") {
+                        broadcastToOthers(room, socket, {
+                            type: "presence-update",
+                            payload: {
+                                userId,
+                                username: cachedUsername || "Guest",
+                                ...data.payload,
                             },
                         });
                         return;
@@ -317,7 +346,7 @@ async function startWebSocketServer() {
                             });
                             cachedUsername = userData?.username || "Authenticated User";
                         } else {
-                            cachedUsername = `Guest (${userId.slice(-4)})`;
+                            cachedUsername = generateGuestName();
                         }
                     }
 

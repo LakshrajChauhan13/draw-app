@@ -57,6 +57,8 @@ const finiteNumber = z.number().finite();
 
 export const strokeStyleSchema = z.enum(["solid", "dashed", "dotted"]);
 export const fillStyleSchema = z.enum(["solid", "translucent"]);
+export const fontFamilySchema = z.enum(["sans", "hand", "mono"]);
+export const textAlignSchema = z.enum(["left", "center", "right"]);
 
 export const pointSchema = z.object({
     x: finiteNumber,
@@ -155,7 +157,9 @@ export const textShapeSchema = baseElementSchema.extend({
     width: finiteNumber,
     height: finiteNumber,
     text: z.string().max(10000),
-    fontSize: finiteNumber.min(6).max(300).optional()
+    fontSize: finiteNumber.min(6).max(300).optional(),
+    fontFamily: fontFamilySchema.optional(),
+    textAlign: textAlignSchema.optional()
 });
 
 export const shapeSchema = z.discriminatedUnion("type", [
@@ -407,6 +411,8 @@ export type SceneDocument = z.infer<typeof sceneDocumentSchema>;
 export type WSClientMessage = z.infer<typeof wsClientMessageSchema>;
 export type WSServerMessage = z.infer<typeof wsServerMessageSchema>;
 export type ViewportSync = z.infer<typeof viewportSyncSchema>;
+export type FontFamily = z.infer<typeof fontFamilySchema>;
+export type TextAlign = z.infer<typeof textAlignSchema>;
 
 // --- COLLATION-SAFE FRACTIONAL Z-ORDER KEYS (lowercase a-z only) ---
 const ORDER_ALPHABET = "abcdefghijklmnopqrstuvwxyz";

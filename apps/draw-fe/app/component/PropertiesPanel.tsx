@@ -1,8 +1,12 @@
 "use client";
 
-import { FillStyle, ShapeStyle, Shapes, StrokeStyle } from "@/draw";
+import { FillStyle, FontFamily, ShapeStyle, Shapes, StrokeStyle, TextAlign } from "@/draw";
+import { ShapeType } from "./Canvas";
 import { Separator } from "@/components/ui/separator";
 import {
+    AlignCenter,
+    AlignLeft,
+    AlignRight,
     ArrowDown,
     ArrowDownToLine,
     ArrowUp,
@@ -25,7 +29,6 @@ const STROKE_COLORS = [
     "#ec4899",
 ];
 
-// Opaque base colors — rendered solid or translucent depending on fillStyle
 const FILL_COLORS = [
     "transparent",
     "#ffffff",
@@ -54,7 +57,27 @@ const STROKE_STYLES: { label: string; value: StrokeStyle }[] = [
     { label: "Dotted", value: "dotted" },
 ];
 
+const FONT_SIZES = [
+    { label: "S", value: 16 },
+    { label: "M", value: 20 },
+    { label: "L", value: 28 },
+    { label: "XL", value: 36 },
+];
+
+const FONT_FAMILIES: { label: string; value: FontFamily }[] = [
+    { label: "Sans", value: "sans" },
+    { label: "Hand", value: "hand" },
+    { label: "Mono", value: "mono" },
+];
+
+const TEXT_ALIGNS: { value: TextAlign; icon: React.ReactNode }[] = [
+    { value: "left", icon: <AlignLeft className="w-3.5 h-3.5" /> },
+    { value: "center", icon: <AlignCenter className="w-3.5 h-3.5" /> },
+    { value: "right", icon: <AlignRight className="w-3.5 h-3.5" /> },
+];
+
 interface PropertiesPanelProps {
+    currentTool: ShapeType;
     activeStyle: ShapeStyle;
     selectedShapes: Shapes[];
     showPanel: boolean;
@@ -68,6 +91,7 @@ interface PropertiesPanelProps {
 }
 
 export function PropertiesPanel({
+    currentTool,
     activeStyle,
     selectedShapes,
     showPanel,
@@ -79,7 +103,7 @@ export function PropertiesPanel({
     onDuplicate,
     onDelete,
 }: PropertiesPanelProps) {
-    const [mobileOpen, setMobileOpen] = useState(false);
+    const [compactExpanded, setCompactExpanded] = useState(false);
 
     if (!showPanel) return null;
 
@@ -92,21 +116,34 @@ export function PropertiesPanel({
     const currentOpacity = target?.opacity ?? activeStyle.opacity;
     const currentRoundness = target?.roundness ?? activeStyle.roundness;
 
+    const textTarget = target?.type === "text" ? target : undefined;
+    const currentFontSize = textTarget?.fontSize ?? activeStyle.fontSize;
+    const currentFontFamily = textTarget?.fontFamily ?? activeStyle.fontFamily;
+    const currentTextAlign = textTarget?.textAlign ?? activeStyle.textAlign;
+
     const hasSelection = selectedShapes.length > 0;
+    const isTextContext =
+        currentTool === "text" || selectedShapes.some((s) => s.type === "text");
+    const isOnlyText =
+        (hasSelection && selectedShapes.every((s) => s.type === "text")) ||
+        (!hasSelection && currentTool === "text");
     const supportsFill =
-        !hasSelection ||
-        selectedShapes.some((s) =>
-            ["rect", "circle", "diamond", "triangle"].includes(s.type)
-        );
+        !isOnlyText &&
+        (!hasSelection ||
+            selectedShapes.some((s) =>
+                ["rect", "circle", "diamond", "triangle"].includes(s.type)
+            ));
     const supportsRoundness =
-        !hasSelection || selectedShapes.some((s) => s.type === "rect");
+        !hasSelection
+            ? currentTool === "rect"
+            : selectedShapes.some((s) => s.type === "rect");
 
     const panelBody = (
-        <div className="flex flex-col gap-4 text-xs text-neutral-200">
-            {/* Stroke Color */}
+        <div className="flex flex-col gap-3.5 text-xs text-neutral-200">
+            {/* Stroke / Text Color */}
             <div>
                 <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
-                    Stroke
+                    {isOnlyText ? "Text Color" : "Stroke"}
                 </p>
                 <div className="flex items-center gap-1.5 flex-wrap">
                     {STROKE_COLORS.map((color) => (
@@ -115,7 +152,7 @@ export function PropertiesPanel({
                             type="button"
                             onClick={() => onStyleChange({ strokeColor: color })}
                             style={{ backgroundColor: color }}
-                            className={`h-6 w-6 rounded-md border transition-all cursor-pointer ${
+                            className={`h-6 w-6 rounded-md border transition-all duration-150 cursor-pointer active:scale-95 ${
                                 currentStroke === color
                                     ? "ring-2 ring-blue-500 ring-offset-2 ring-offset-neutral-900 scale-105 border-white"
                                     : "border-neutral-700 hover:scale-105"
@@ -123,10 +160,9 @@ export function PropertiesPanel({
                             title={color}
                         />
                     ))}
-                    {/* Custom Stroke Picker */}
                     <label
                         className="h-6 w-6 rounded-md border border-neutral-700 overflow-hidden cursor-pointer hover:scale-105 transition-transform ml-auto"
-                        title="Custom stroke color"
+                        title="Custom color"
                         style={{
                             background:
                                 "conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444)",
@@ -142,7 +178,7 @@ export function PropertiesPanel({
                 </div>
             </div>
 
-            {/* Background Fill & Solid/Translucent Toggle */}
+            {/* Background Fill */}
             {supportsFill && (
                 <div>
                     <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
@@ -167,7 +203,7 @@ export function PropertiesPanel({
                                               opacity: currentFillStyle === "translucent" ? 0.45 : 1,
                                           }
                                 }
-                                className={`h-6 w-6 rounded-md border transition-all cursor-pointer ${
+                                className={`h-6 w-6 rounded-md border transition-all duration-150 cursor-pointer active:scale-95 ${
                                     currentFill === color
                                         ? "ring-2 ring-blue-500 ring-offset-2 ring-offset-neutral-900 scale-105 border-white"
                                         : "border-neutral-700 hover:scale-105"
@@ -175,7 +211,6 @@ export function PropertiesPanel({
                                 title={color === "transparent" ? "Transparent" : color}
                             />
                         ))}
-                        {/* Custom Fill Picker */}
                         <label
                             className="h-6 w-6 rounded-md border border-neutral-700 overflow-hidden cursor-pointer hover:scale-105 transition-transform ml-auto"
                             title="Custom background color"
@@ -193,84 +228,153 @@ export function PropertiesPanel({
                         </label>
                     </div>
 
-                    {/* Solid vs Translucent Fill Mode */}
                     {currentFill !== "transparent" && (
-                        <div>
-                            <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-1.5 font-medium">
-                                Fill Style
-                            </p>
-                            <div className="grid grid-cols-2 gap-1.5">
-                                {FILL_STYLES.map((fs) => (
-                                    <button
-                                        key={fs.value}
-                                        type="button"
-                                        onClick={() => onStyleChange({ fillStyle: fs.value })}
-                                        className={`h-8 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
-                                            currentFillStyle === fs.value
-                                                ? "bg-blue-600/25 border-blue-500 text-blue-300"
-                                                : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
-                                        }`}
-                                    >
-                                        {fs.label}
-                                    </button>
-                                ))}
-                            </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                            {FILL_STYLES.map((fs) => (
+                                <button
+                                    key={fs.value}
+                                    type="button"
+                                    onClick={() => onStyleChange({ fillStyle: fs.value })}
+                                    className={`h-7 rounded-lg border text-xs font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
+                                        currentFillStyle === fs.value
+                                            ? "bg-blue-600/25 border-blue-500 text-blue-300"
+                                            : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
+                                    }`}
+                                >
+                                    {fs.label}
+                                </button>
+                            ))}
                         </div>
                     )}
                 </div>
             )}
 
-            <Separator className="bg-neutral-800" />
+            {/* Text Typography Controls (Excalidraw-style) */}
+            {isTextContext && (
+                <>
+                    <Separator className="bg-neutral-800" />
+                    <div>
+                        <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
+                            Font Size
+                        </p>
+                        <div className="grid grid-cols-4 gap-1.5">
+                            {FONT_SIZES.map((fs) => (
+                                <button
+                                    key={fs.label}
+                                    type="button"
+                                    onClick={() => onStyleChange({ fontSize: fs.value })}
+                                    className={`h-7 rounded-lg border text-xs font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
+                                        Math.round(currentFontSize) === fs.value
+                                            ? "bg-blue-600/25 border-blue-500 text-blue-300"
+                                            : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
+                                    }`}
+                                >
+                                    {fs.label}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
 
-            {/* Stroke Width */}
-            <div>
-                <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
-                    Stroke Width
-                </p>
-                <div className="grid grid-cols-3 gap-1.5">
-                    {STROKE_WIDTHS.map((w) => (
-                        <button
-                            key={w.label}
-                            type="button"
-                            onClick={() => onStyleChange({ strokeWidth: w.value })}
-                            className={`h-8 rounded-lg border flex items-center justify-center transition-colors cursor-pointer ${
-                                currentWidth === w.value
-                                    ? "bg-blue-600/25 border-blue-500 text-blue-300"
-                                    : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800"
-                            }`}
-                            title={w.label}
-                        >
-                            <span
-                                className="w-6 rounded-full bg-current"
-                                style={{ height: `${w.barH}px` }}
-                            />
-                        </button>
-                    ))}
-                </div>
-            </div>
+                    <div>
+                        <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
+                            Font Family
+                        </p>
+                        <div className="grid grid-cols-3 gap-1.5">
+                            {FONT_FAMILIES.map((ff) => (
+                                <button
+                                    key={ff.value}
+                                    type="button"
+                                    onClick={() => onStyleChange({ fontFamily: ff.value })}
+                                    className={`h-7 rounded-lg border text-xs font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
+                                        currentFontFamily === ff.value
+                                            ? "bg-blue-600/25 border-blue-500 text-blue-300"
+                                            : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
+                                    }`}
+                                >
+                                    {ff.label}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
 
-            {/* Stroke Style */}
-            <div>
-                <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
-                    Stroke Style
-                </p>
-                <div className="grid grid-cols-3 gap-1.5">
-                    {STROKE_STYLES.map((st) => (
-                        <button
-                            key={st.value}
-                            type="button"
-                            onClick={() => onStyleChange({ strokeStyle: st.value })}
-                            className={`h-8 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
-                                currentStrokeStyle === st.value
-                                    ? "bg-blue-600/25 border-blue-500 text-blue-300"
-                                    : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
-                            }`}
-                        >
-                            {st.label}
-                        </button>
-                    ))}
-                </div>
-            </div>
+                    <div>
+                        <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
+                            Text Align
+                        </p>
+                        <div className="grid grid-cols-3 gap-1.5">
+                            {TEXT_ALIGNS.map((ta) => (
+                                <button
+                                    key={ta.value}
+                                    type="button"
+                                    onClick={() => onStyleChange({ textAlign: ta.value })}
+                                    className={`h-7 rounded-lg border flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-95 ${
+                                        currentTextAlign === ta.value
+                                            ? "bg-blue-600/25 border-blue-500 text-blue-300"
+                                            : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
+                                    }`}
+                                    title={`Align ${ta.value}`}
+                                >
+                                    {ta.icon}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                </>
+            )}
+
+            {/* Stroke Width & Style (hidden for text-only selection) */}
+            {!isOnlyText && (
+                <>
+                    <Separator className="bg-neutral-800" />
+                    <div>
+                        <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
+                            Stroke Width
+                        </p>
+                        <div className="grid grid-cols-3 gap-1.5">
+                            {STROKE_WIDTHS.map((w) => (
+                                <button
+                                    key={w.label}
+                                    type="button"
+                                    onClick={() => onStyleChange({ strokeWidth: w.value })}
+                                    className={`h-7 rounded-lg border flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-95 ${
+                                        currentWidth === w.value
+                                            ? "bg-blue-600/25 border-blue-500 text-blue-300"
+                                            : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800"
+                                    }`}
+                                    title={w.label}
+                                >
+                                    <span
+                                        className="w-6 rounded-full bg-current"
+                                        style={{ height: `${w.barH}px` }}
+                                    />
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
+                    <div>
+                        <p className="text-[11px] uppercase tracking-wider text-neutral-400 mb-2 font-medium">
+                            Stroke Style
+                        </p>
+                        <div className="grid grid-cols-3 gap-1.5">
+                            {STROKE_STYLES.map((st) => (
+                                <button
+                                    key={st.value}
+                                    type="button"
+                                    onClick={() => onStyleChange({ strokeStyle: st.value })}
+                                    className={`h-7 rounded-lg border text-xs font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
+                                        currentStrokeStyle === st.value
+                                            ? "bg-blue-600/25 border-blue-500 text-blue-300"
+                                            : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
+                                    }`}
+                                >
+                                    {st.label}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                </>
+            )}
 
             {/* Corner Radius */}
             {supportsRoundness && (
@@ -287,7 +391,7 @@ export function PropertiesPanel({
                                 key={opt.label}
                                 type="button"
                                 onClick={() => onStyleChange({ roundness: opt.value })}
-                                className={`h-8 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                                className={`h-7 rounded-lg border text-xs font-medium transition-all duration-150 cursor-pointer active:scale-95 ${
                                     currentRoundness === opt.value
                                         ? "bg-blue-600/25 border-blue-500 text-blue-300"
                                         : "bg-neutral-800/70 border-neutral-800 hover:bg-neutral-800 text-neutral-300"
@@ -331,34 +435,34 @@ export function PropertiesPanel({
                             <button
                                 type="button"
                                 onClick={onSendToBack}
-                                className="h-8 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-colors"
+                                className="h-7 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-all active:scale-95"
                                 title="Send to Back"
                             >
-                                <ArrowDownToLine className="w-4 h-4" />
+                                <ArrowDownToLine className="w-3.5 h-3.5" />
                             </button>
                             <button
                                 type="button"
                                 onClick={onSendBackward}
-                                className="h-8 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-colors"
+                                className="h-7 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-all active:scale-95"
                                 title="Send Backward"
                             >
-                                <ArrowDown className="w-4 h-4" />
+                                <ArrowDown className="w-3.5 h-3.5" />
                             </button>
                             <button
                                 type="button"
                                 onClick={onBringForward}
-                                className="h-8 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-colors"
+                                className="h-7 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-all active:scale-95"
                                 title="Bring Forward"
                             >
-                                <ArrowUp className="w-4 h-4" />
+                                <ArrowUp className="w-3.5 h-3.5" />
                             </button>
                             <button
                                 type="button"
                                 onClick={onBringToFront}
-                                className="h-8 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-colors"
+                                className="h-7 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center cursor-pointer transition-all active:scale-95"
                                 title="Bring to Front"
                             >
-                                <ArrowUpToLine className="w-4 h-4" />
+                                <ArrowUpToLine className="w-3.5 h-3.5" />
                             </button>
                         </div>
                     </div>
@@ -371,7 +475,7 @@ export function PropertiesPanel({
                             <button
                                 type="button"
                                 onClick={onDuplicate}
-                                className="h-8 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                                className="h-7 rounded-lg bg-neutral-800/70 border border-neutral-800 hover:bg-neutral-800 flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-95"
                                 title="Duplicate (Ctrl+D)"
                             >
                                 <Copy className="w-3.5 h-3.5" />
@@ -380,7 +484,7 @@ export function PropertiesPanel({
                             <button
                                 type="button"
                                 onClick={onDelete}
-                                className="h-8 rounded-lg bg-red-950/40 border border-red-900/50 text-red-400 hover:bg-red-900/50 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                                className="h-7 rounded-lg bg-red-950/40 border border-red-900/50 text-red-400 hover:bg-red-900/50 flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-95"
                                 title="Delete (Del)"
                             >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -395,29 +499,92 @@ export function PropertiesPanel({
 
     return (
         <>
-            {/* Mobile Toggle Button */}
-            <button
-                type="button"
-                onClick={() => setMobileOpen((prev) => !prev)}
-                className="md:hidden absolute top-14 left-3 z-50 p-2.5 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-neutral-800 text-neutral-200 shadow-lg cursor-pointer"
-                title="Properties"
-            >
-                {mobileOpen ? (
-                    <X className="w-4 h-4" />
-                ) : (
-                    <SlidersHorizontal className="w-4 h-4" />
-                )}
-            </button>
+            {/* Compact Vertical Mini Rail (shown on < lg screens, Excalidraw style) */}
+            <div className="lg:hidden absolute left-3 top-1/2 -translate-y-1/2 z-50 flex items-start gap-2">
+                <div className="flex flex-col items-center gap-2 p-1.5 rounded-xl bg-neutral-900/95 backdrop-blur-md border border-neutral-800 shadow-xl">
+                    {/* Stroke Swatch */}
+                    <button
+                        type="button"
+                        onClick={() => setCompactExpanded((prev) => !prev)}
+                        style={{ backgroundColor: currentStroke }}
+                        className="h-7 w-7 rounded-lg border border-neutral-700 transition-transform hover:scale-105 active:scale-95 cursor-pointer"
+                        title="Stroke color"
+                    />
+                    {/* Fill Swatch */}
+                    {supportsFill && (
+                        <button
+                            type="button"
+                            onClick={() => setCompactExpanded((prev) => !prev)}
+                            style={
+                                currentFill === "transparent"
+                                    ? {
+                                          backgroundImage:
+                                              "linear-gradient(45deg, #2a2a2a 25%, transparent 25%), linear-gradient(-45deg, #2a2a2a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #2a2a2a 75%), linear-gradient(-45deg, transparent 75%, #2a2a2a 75%)",
+                                          backgroundSize: "8px 8px",
+                                          backgroundPosition: "0 0, 0 4px, 4px -4px, -4px 0px",
+                                      }
+                                    : {
+                                          backgroundColor: currentFill,
+                                          opacity: currentFillStyle === "translucent" ? 0.55 : 1,
+                                      }
+                            }
+                            className="h-7 w-7 rounded-lg border border-neutral-700 transition-transform hover:scale-105 active:scale-95 cursor-pointer"
+                            title="Background fill"
+                        />
+                    )}
 
-            {/* Mobile Floating Drawer */}
-            {mobileOpen && (
-                <div className="md:hidden absolute top-26 left-3 z-50 w-72 max-h-[60dvh] overflow-y-auto bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-2xl p-4 shadow-2xl">
-                    {panelBody}
+                    <Separator className="bg-neutral-800 w-5" />
+
+                    {/* Expand / Collapse Full Styling Panel */}
+                    <button
+                        type="button"
+                        onClick={() => setCompactExpanded((prev) => !prev)}
+                        className={`h-7 w-7 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                            compactExpanded
+                                ? "bg-blue-600/25 text-blue-300"
+                                : "text-neutral-300 hover:bg-neutral-800"
+                        }`}
+                        title={compactExpanded ? "Close properties" : "More properties"}
+                    >
+                        {compactExpanded ? (
+                            <X className="w-4 h-4" />
+                        ) : (
+                            <SlidersHorizontal className="w-4 h-4" />
+                        )}
+                    </button>
+
+                    {hasSelection && (
+                        <>
+                            <button
+                                type="button"
+                                onClick={onDuplicate}
+                                className="h-7 w-7 rounded-lg text-neutral-300 hover:bg-neutral-800 flex items-center justify-center transition-colors cursor-pointer active:scale-95"
+                                title="Duplicate"
+                            >
+                                <Copy className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                                type="button"
+                                onClick={onDelete}
+                                className="h-7 w-7 rounded-lg text-red-400 hover:bg-red-950/60 flex items-center justify-center transition-colors cursor-pointer active:scale-95"
+                                title="Delete"
+                            >
+                                <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                        </>
+                    )}
                 </div>
-            )}
 
-            {/* Desktop Persistent Left Sidebar (Excalidraw-sized) */}
-            <div className="hidden md:block absolute left-4 top-1/2 -translate-y-1/2 z-50 w-64 max-h-[82dvh] overflow-y-auto bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-2xl p-4 shadow-2xl">
+                {/* Expanded Floating Card Beside Mini Rail */}
+                {compactExpanded && (
+                    <div className="w-60 max-h-[65dvh] overflow-y-auto bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-2xl p-3.5 shadow-2xl animate-in fade-in-0 zoom-in-95 duration-150">
+                        {panelBody}
+                    </div>
+                )}
+            </div>
+
+            {/* Desktop Full Left Sidebar (shown on lg+ screens) */}
+            <div className="hidden lg:block absolute left-4 top-1/2 -translate-y-1/2 z-50 w-60 max-h-[82dvh] overflow-y-auto bg-neutral-900/95 backdrop-blur-md border border-neutral-800 rounded-2xl p-4 shadow-2xl">
                 {panelBody}
             </div>
         </>

@@ -1,5 +1,6 @@
 "use client";
 
+import { WSMessageListener } from "@/ContextAPI/WebSocketContextProvider";
 import {
     CanvasEngine,
     CanvasTheme,
@@ -9,6 +10,7 @@ import {
     TextEditRequest,
     getColorForUser, 
     RoomParticipant,
+    getFontFamilyCSS
 } from "@/draw";
 import { useEffect, useRef, useState } from "react";
 import { ReadyState, SendMessage } from "react-use-websocket";
@@ -87,7 +89,7 @@ const FONT_STEP = 2;
 export function Canvas({
     roomId,
     sendMessage,
-    lastMessage,
+    subscribe,
     gotExistingShapes,
     accessMode,
     admin,
@@ -96,7 +98,7 @@ export function Canvas({
 }: {
     roomId: string;
     sendMessage: SendMessage;
-    lastMessage: MessageEvent<any> | null;
+    subscribe: (listener: WSMessageListener) => () => void;
     gotExistingShapes: Shapes[];
     accessMode: AccessMode;
     admin: boolean;
@@ -266,91 +268,127 @@ export function Canvas({
         return () => window.removeEventListener("keydown", onKeyDown);
     }, [isReadOnly]);
 
-    // 5. Handle incoming WebSocket events through CanvasEngine
+// 5. Handle EVERY incoming WebSocket message directly via pub/sub (zero dropped frames)
     useEffect(() => {
-        if (!lastMessage) return;
+        return subscribe((event) => {
+            if (typeof event.data !== "string") return;
 
-        try {
-            const data = JSON.parse(lastMessage.data);
+            try {
+                const data = JSON.parse(event.data);
 
-            if (data.type === "access-mode-update" && data.payload.accessMode) {
-                setLocalAccessMode(data.payload.accessMode);
-            }
+                if (data.type === "joined" && data.payload?.selfUserId) {
+                    setSelfUserId(data.payload.selfUserId);
+                }
 
-            const engine = engineRef.current;
-            if (!engine) return;
+                if (data.type === "room-users" && Array.isArray(data.payload?.users)) {
+                    setParticipants(
+                        data.payload.users.map((u: { userId: string; username: string }) => ({
+                            ...u,
+                            color: getColorForUser(u.userId),
+                        }))
+                    );
+                }
 
-            if (data.type === "received" && data.payload.drawing) {
-                engine.addRemoteShape(data.payload.drawing);
-            }
+                if (data.type === "access-mode-update" && data.payload?.accessMode) {
+                    setLocalAccessMode(data.payload.accessMode);
+                }
 
-            if (data.type === "shape-updated" && data.payload.shape) {
-                engine.updateRemoteShape(data.payload.shape);
-            }
+                if (data.type === "system" && data.message) {
+                    toast.message(data.message);
+                }
 
-            if (data.type === "shape-deleted" && data.payload.shapeId) {
-                engine.deleteRemoteShape(data.payload.shapeId);
-            }
+                if (data.type === "error" && data.message) {
+                    toast.error(data.message);
+                }
 
-            if (data.type === "cursor-update" && data.payload) {
-                engine.updateRemoteCursor(
-                    data.payload.userId,
-                    data.payload.username,
-                    data.payload.x,
-                    data.payload.y,
-                    data.payload.viewport
-                );
-            }
+                const engine = engineRef.current;
+                if (!engine) return;
 
-            if (data.type === "cursor-leave" && data.payload?.userId) {
-                engine.removeRemoteCursor(data.payload.userId);
-            }
+                if (data.type === "ack" && data.payload) {
+                    engine.handleAck(data.payload);
+                }
 
-            if (data.type === "live-preview-update" && data.payload.previewShape) {
-                engine.setCollaboratorPreview(data.payload.previewShape, data.payload.userId);
-            }
+                if (data.type === "sync-state" && data.payload) {
+                    engine.applySyncState(data.payload.shapes, data.payload.roomRevision);
+                }
 
-            if (data.type === "clear-live-preview") {
-                engine.setCollaboratorPreview(null, data.payload?.userId);
-            }
+                if (data.type === "received" && data.payload?.drawing) {
+                    engine.addRemoteShape(data.payload.drawing, data.payload.roomRevision);
+                }
 
-            if (data.type === "shape-reordered" && data.payload) {
-                engine.reorderRemoteShape(
-                    data.payload.shapeId,
-                    data.payload.orderKey,
-                    data.payload.version,
-                    data.payload.roomRevision
-                );
-            }
-            
-            if (data.type === "joined" && data.payload?.selfUserId) {
-                setSelfUserId(data.payload.selfUserId);
-            }
-            
-            if (data.type === "room-users" && Array.isArray(data.payload?.users)) {
-                setParticipants(
-                    data.payload.users.map((u: { userId: string; username: string }) => ({
-                        ...u,
-                        color: getColorForUser(u.userId),
-                    }))
-                );
-            }
+                if (data.type === "shape-updated" && data.payload?.shape) {
+                    engine.updateRemoteShape(data.payload.shape, data.payload.roomRevision);
+                }
 
-            if (data.type === "presence-update" && data.payload) {
-                engine.updateRemotePresence(data.payload);
-            }
+                if (data.type === "shape-reordered" && data.payload) {
+                    engine.reorderRemoteShape(
+                        data.payload.shapeId,
+                        data.payload.orderKey,
+                        data.payload.version,
+                        data.payload.roomRevision
+                    );
+                }
 
-            if (data.type === "system") {
-                toast.message(data.message);
+                if (data.type === "shape-deleted" && data.payload?.shapeId) {
+                    engine.deleteRemoteShape(data.payload.shapeId, data.payload.roomRevision);
+                }
+
+                if (data.type === "canvas-cleared") {
+                    engine.clearRemoteCanvas(data.payload?.roomRevision);
+                }
+
+                if (data.type === "cursor-update" && data.payload) {
+                    engine.updateRemoteCursor(
+                        data.payload.userId,
+                        data.payload.username,
+                        data.payload.x,
+                        data.payload.y,
+                        data.payload.viewport
+                    );
+                }
+
+                if (data.type === "presence-update" && data.payload) {
+                    engine.updateRemotePresence(data.payload);
+                }
+
+                if (data.type === "cursor-leave" && data.payload?.userId) {
+                    engine.removeRemoteCursor(data.payload.userId);
+                }
+
+                if (data.type === "live-preview-update" && data.payload?.previewShape) {
+                    engine.setCollaboratorPreview(
+                        data.payload.previewShape,
+                        data.payload.userId
+                    );
+                }
+
+                if (data.type === "clear-live-preview") {
+                    engine.setCollaboratorPreview(null, data.payload?.userId);
+                }
+            } catch (error) {
+                console.error("Payload synchronization error exception:", error);
             }
-        } catch (error) {
-            console.error("Payload synchronization error exception:", error);
-        }
-    }, [lastMessage]);
+        });
+    }, [subscribe]);
 
     const handleToolChange = (tool: ShapeType) => {
         setCurrentTool(tool);
         engineRef.current?.setTool(tool);
+    };
+
+    const handleTextChange = (nextVal: string) => {
+        setTextValue(nextVal);
+        if (textEdit) {
+            engineRef.current?.emitLiveTextPreview(
+                textEdit.shapeId,
+                nextVal,
+                textEdit.worldX,
+                textEdit.worldY,
+                textEdit.fontSize,
+                textEdit.fontFamily,
+                textEdit.textAlign
+            );
+        }
     };
 
     const handleStyleChange = (patch: Partial<ShapeStyle>) => {
@@ -416,7 +454,9 @@ export function Canvas({
             textValue,
             textEdit.worldX,
             textEdit.worldY,
-            textEdit.fontSize
+            textEdit.fontSize,
+            textEdit.fontFamily,
+            textEdit.textAlign
         );
         setTextEdit(null);
         setTextValue("");
@@ -518,28 +558,37 @@ export function Canvas({
                 <textarea
                     ref={textInputRef}
                     value={textValue}
-                    onChange={(e) => setTextValue(e.target.value)}
+                    onChange={(e) => handleTextChange(e.target.value)}
                     onBlur={() => handleCommitText(false)}
                     onKeyDown={handleTextKeyDown}
                     style={{
                         position: "fixed",
                         left: `${textEdit.screenX}px`,
                         top: `${textEdit.screenY}px`,
+                        width: `${Math.max(
+                            48,
+                            engineRef.current?.measureTextBoxWidth(
+                                textValue,
+                                textEdit.fontSize,
+                                textEdit.fontFamily
+                            ) ?? 120
+                        )}px`,
                         fontSize: `${textEdit.fontSize * zoom}px`,
                         lineHeight: `${lineHeightPx}px`,
                         height: `${Math.max(1, lines.length) * lineHeightPx}px`,
                         color: textEdit.color,
-                        fontFamily: "ui-sans-serif, system-ui, -apple-system, sans-serif",
+                        fontFamily: getFontFamilyCSS(textEdit.fontFamily),
+                        textAlign: textEdit.textAlign,
                     }}
-                    className={`z-50 bg-transparent border-0 outline-none ring-0 shadow-none focus:outline-none focus:ring-0 resize-none overflow-hidden min-w-[2ch] p-0 m-0 whitespace-pre ${
+                    className={`z-50 bg-transparent border-0 outline-none ring-0 shadow-none focus:outline-none focus:ring-0 resize-none overflow-hidden p-0 m-0 whitespace-pre ${
                         theme === "dark" ? "caret-white" : "caret-neutral-900"
                     }`}
-                    cols={Math.max(2, ...lines.map((l) => l.length + 1))}
                 />
             )}
 
             {/* Left Properties Panel */}
             <PropertiesPanel
+                currentTool={currentTool}
                 activeStyle={activeStyle}
                 selectedShapes={selectedShapes}
                 showPanel={showPropertiesPanel}
@@ -630,39 +679,80 @@ export function Canvas({
             {/* Top-right Access Mode Badge */}
             <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-50 flex gap-2">
                 {participants.length > 0 && (
-                    <div className="flex items-center -space-x-1.5 mr-1">
-                        {participants.map((p) => {
-                            const isSelf = p.userId === selfUserId;
-                            const isFollowing = followingUserId === p.userId;
-                            return (
-                                <button
-                                    key={p.userId}
-                                    type="button"
-                                    disabled={isSelf}
-                                    onClick={() =>
-                                        engineRef.current?.followUser(isFollowing ? null : p.userId)
-                                    }
-                                    style={{ backgroundColor: p.color }}
-                                    className={`h-8 w-8 rounded-full text-xs font-bold text-white flex items-center justify-center border-2 transition-transform ${
-                                        isSelf
-                                            ? "border-neutral-400 cursor-default opacity-90"
-                                            : isFollowing
-                                            ? "border-white ring-2 ring-blue-500 scale-110 z-10 cursor-pointer"
-                                            : "border-neutral-950 hover:scale-110 cursor-pointer"
-                                    }`}
-                                    title={
-                                        isSelf
-                                            ? `${p.username} (You)`
-                                            : isFollowing
-                                            ? `Stop following ${p.username}`
-                                            : `Follow ${p.username}`
-                                    }
-                                >
-                                    {p.username.slice(0, 2).toUpperCase()}
-                                </button>
-                            );
-                        })}
-                    </div>
+                    <DropdownMenu>
+                        <DropdownMenuTrigger
+                            className="h-8 sm:h-9 px-2 rounded-full bg-neutral-900/95 backdrop-blur-md border border-neutral-800 hover:bg-neutral-800 flex items-center gap-1.5 shadow-md cursor-pointer transition-all active:scale-95"
+                            title="Collaborators — click to follow"
+                        >
+                            <div className="flex items-center -space-x-2">
+                                {participants.slice(0, 3).map((p) => (
+                                    <span
+                                        key={p.userId}
+                                        style={{ backgroundColor: p.color }}
+                                        className={`h-6 w-6 rounded-full text-[10px] font-bold text-white flex items-center justify-center border-2 ${
+                                            followingUserId === p.userId
+                                                ? "border-white ring-1 ring-blue-500"
+                                                : "border-neutral-900"
+                                        }`}
+                                    >
+                                        {p.username.slice(0, 1).toUpperCase()}
+                                    </span>
+                                ))}
+                            </div>
+                            {participants.length > 3 && (
+                                <span className="text-[11px] font-mono text-neutral-400 pr-0.5">
+                                    +{participants.length - 3}
+                                </span>
+                            )}
+                            <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                        </DropdownMenuTrigger>
+
+                        <DropdownMenuContent align="end" className="w-60 p-1.5">
+                            <DropdownMenuGroup>
+                            <DropdownMenuLabel className="text-xs font-normal text-muted-foreground text-center py-1.5">
+                                Click on user to follow
+                            </DropdownMenuLabel>
+                            <DropdownMenuSeparator />
+                            <div className="max-h-60 overflow-y-auto space-y-0.5">
+                                {participants.map((p) => {
+                                    const isSelf = p.userId === selfUserId;
+                                    const isFollowing = followingUserId === p.userId;
+                                    return (
+                                        <DropdownMenuItem
+                                            key={p.userId}
+                                            disabled={isSelf}
+                                            onClick={() =>
+                                                engineRef.current?.followUser(isFollowing ? null : p.userId)
+                                            }
+                                            className={`flex items-center justify-between gap-2 px-2 py-2 rounded-md text-xs ${
+                                                isSelf ? "opacity-75 cursor-default" : "cursor-pointer"
+                                            } ${isFollowing ? "bg-blue-500/15 text-blue-300" : ""}`}
+                                        >
+                                            <span className="flex items-center gap-2.5 min-w-0">
+                                                <span
+                                                    style={{ backgroundColor: p.color }}
+                                                    className="h-6 w-6 shrink-0 rounded-full text-[11px] font-bold text-white flex items-center justify-center"
+                                                >
+                                                    {p.username.slice(0, 1).toUpperCase()}
+                                                </span>
+                                                <span className="truncate font-medium">{p.username}</span>
+                                            </span>
+                                            {isSelf ? (
+                                                <span className="text-[11px] text-muted-foreground shrink-0">
+                                                    (You)
+                                                </span>
+                                            ) : isFollowing ? (
+                                                <span className="text-[10px] font-mono text-blue-400 shrink-0">
+                                                    Following
+                                                </span>
+                                            ) : null}
+                                        </DropdownMenuItem>
+                                    );
+                                })}
+                            </div>
+                            </DropdownMenuGroup>
+                        </DropdownMenuContent>
+                    </DropdownMenu>
                 )}
                 
                 {admin ? (

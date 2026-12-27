@@ -15,7 +15,7 @@ export function RoomCanvas({ roomId, gotExistingShapes, accessMode, admin, initi
     admin: boolean;
     initialRevision: number;
 }) {
-    const { sendMessage, lastMessage, readyState } = useGlobalWebSocket();
+    const { sendMessage, subscribe, readyState } = useGlobalWebSocket();
     const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
 
     useEffect(() => {
@@ -49,7 +49,7 @@ export function RoomCanvas({ roomId, gotExistingShapes, accessMode, admin, initi
             <Canvas
                 roomId={roomId}
                 sendMessage={sendMessage}
-                lastMessage={lastMessage}
+                subscribe={subscribe}
                 gotExistingShapes={gotExistingShapes}
                 accessMode={accessMode}
                 admin={admin}
