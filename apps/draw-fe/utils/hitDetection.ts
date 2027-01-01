@@ -11,25 +11,58 @@ export type BoundingBox = {
 
 export const HANDLE_SIZE = 8;
 export const SELECTION_PADDING = 6;
+export const ROTATE_HANDLE_OFFSET = 24;
+export const ROTATE_HANDLE_RADIUS = 5;
 
-export function getCursorForHandle(handle: ResizeHandle): string {
-    switch (handle) {
-        case "nw":
-        case "se":
-            return "nwse-resize";
-        case "ne":
-        case "sw":
-            return "nesw-resize";
-        case "n":
-        case "s":
+export function rotatePoint(
+    px: number,
+    py: number,
+    cx: number,
+    cy: number,
+    angle: number
+): { x: number; y: number } {
+    if (!angle) return { x: px, y: py };
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const dx = px - cx;
+    const dy = py - cy;
+    return {
+        x: cx + dx * cos - dy * sin,
+        y: cy + dx * sin + dy * cos,
+    };
+}
+
+// Returns the accurate resize cursor accounting for the shape's current rotation angle
+export function getCursorForHandle(handle: ResizeHandle, angle: number = 0): string {
+    const baseDegMap: Record<ResizeHandle, number> = {
+        n: 0,
+        ne: 45,
+        e: 90,
+        se: 135,
+        s: 180,
+        sw: 225,
+        w: 270,
+        nw: 315,
+    };
+
+    const totalDeg = (baseDegMap[handle] + (angle * 180) / Math.PI) % 180;
+    const normalized = totalDeg < 0 ? totalDeg + 180 : totalDeg;
+    const sector = Math.round(normalized / 45) % 4;
+
+    switch (sector) {
+        case 0:
             return "ns-resize";
-        case "e":
-        case "w":
+        case 1:
+            return "nesw-resize";
+        case 2:
             return "ew-resize";
+        default:
+            return "nwse-resize";
     }
 }
 
-export function getShapeBounds(shape: Shapes): BoundingBox {
+// Unrotated local bounding box (used as the shape's rotation pivot & rotated selection box)
+export function getUnrotatedShapeBounds(shape: Shapes): BoundingBox {
     if (shape.type === "rect" || shape.type === "text") {
         return {
             minX: Math.min(shape.startX, shape.startX + shape.width),
@@ -62,6 +95,80 @@ export function getShapeBounds(shape: Shapes): BoundingBox {
         minY: Math.min(shape.startY, shape.endY),
         maxY: Math.max(shape.startY, shape.endY),
     };
+}
+
+function boundsFromPoints(pts: { x: number; y: number }[]): BoundingBox {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of pts) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+    }
+    return { minX, maxX, minY, maxY };
+}
+
+// World-space axis-aligned bounding box (exact for both unrotated and rotated shapes)
+export function getShapeBounds(shape: Shapes): BoundingBox {
+    const ub = getUnrotatedShapeBounds(shape);
+    const angle = shape.angle ?? 0;
+    if (!angle) return ub;
+
+    const cx = (ub.minX + ub.maxX) / 2;
+    const cy = (ub.minY + ub.maxY) / 2;
+
+    if (shape.type === "circle") {
+        const rx = (ub.maxX - ub.minX) / 2;
+        const ry = (ub.maxY - ub.minY) / 2;
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        const halfW = Math.hypot(rx * cos, ry * sin);
+        const halfH = Math.hypot(rx * sin, ry * cos);
+        return {
+            minX: cx - halfW,
+            maxX: cx + halfW,
+            minY: cy - halfH,
+            maxY: cy + halfH,
+        };
+    }
+
+    if (shape.type === "diamond") {
+        return boundsFromPoints([
+            rotatePoint(cx, shape.startY, cx, cy, angle),
+            rotatePoint(shape.endX, cy, cx, cy, angle),
+            rotatePoint(cx, shape.endY, cx, cy, angle),
+            rotatePoint(shape.startX, cy, cx, cy, angle),
+        ]);
+    }
+
+    if (shape.type === "triangle") {
+        return boundsFromPoints([
+            rotatePoint((shape.startX + shape.endX) / 2, shape.startY, cx, cy, angle),
+            rotatePoint(shape.endX, shape.endY, cx, cy, angle),
+            rotatePoint(shape.startX, shape.endY, cx, cy, angle),
+        ]);
+    }
+
+    if (shape.type === "line" || shape.type === "arrow") {
+        return boundsFromPoints([
+            rotatePoint(shape.startX, shape.startY, cx, cy, angle),
+            rotatePoint(shape.endX, shape.endY, cx, cy, angle),
+        ]);
+    }
+
+    if (shape.type === "freedraw" && shape.points.length > 0) {
+        return boundsFromPoints(shape.points.map((p) => rotatePoint(p.x, p.y, cx, cy, angle)));
+    }
+
+    return boundsFromPoints([
+        rotatePoint(ub.minX, ub.minY, cx, cy, angle),
+        rotatePoint(ub.maxX, ub.minY, cx, cy, angle),
+        rotatePoint(ub.maxX, ub.maxY, cx, cy, angle),
+        rotatePoint(ub.minX, ub.maxY, cx, cy, angle),
+    ]);
 }
 
 export function getCombinedBounds(shapes: Shapes[]): BoundingBox | null {
@@ -104,7 +211,7 @@ export function doesShapeIntersectBox(shape: Shapes, box: BoundingBox): boolean 
     );
 }
 
-// Active only when a shape/group is ALREADY selected
+// Active only when a shape/group is ALREADY selected (expects local coords if shape is rotated)
 export function isPointInSelectionBox(
     x: number,
     y: number,
@@ -120,7 +227,21 @@ export function isPointInSelectionBox(
     );
 }
 
-// Checks 4 corner handles first, then all 4 edges
+// Hit-tests the top-center circular rotation handle (expects local coords if shape is rotated)
+export function isPointOnRotationHandle(
+    x: number,
+    y: number,
+    bounds: BoundingBox,
+    scale: number = 1
+): boolean {
+    const padding = SELECTION_PADDING / scale;
+    const midX = (bounds.minX + bounds.maxX) / 2;
+    const handleY = bounds.minY - padding - ROTATE_HANDLE_OFFSET / scale;
+    const hitRadius = (ROTATE_HANDLE_RADIUS + 5) / scale;
+    return Math.hypot(x - midX, y - handleY) <= hitRadius;
+}
+
+// Checks 4 corner handles first, then all 4 edges (expects local coords if shape is rotated)
 export function getResizeHandleAtPosition(
     x: number,
     y: number,
@@ -222,32 +343,45 @@ export const getShapeAtPosition = (
         const shape = shapes[i]!;
         const threshold = Math.max(8 / scale, (shape.strokeWidth ?? 1.5) / 2 + 4 / scale);
         const filled = isFilledShape(shape);
+        const ub = getUnrotatedShapeBounds(shape);
+
+        // Map world pointer into the shape's unrotated local coordinate space
+        const angle = shape.angle ?? 0;
+        let lx = x;
+        let ly = y;
+        if (angle !== 0) {
+            const cx = (ub.minX + ub.maxX) / 2;
+            const cy = (ub.minY + ub.maxY) / 2;
+            const local = rotatePoint(x, y, cx, cy, -angle);
+            lx = local.x;
+            ly = local.y;
+        }
 
         switch (shape.type) {
             case "text": {
-                const { minX, maxX, minY, maxY } = getShapeBounds(shape);
-                if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
+                const { minX, maxX, minY, maxY } = ub;
+                if (lx >= minX && lx <= maxX && ly >= minY && ly <= maxY) {
                     return shape;
                 }
                 break;
             }
             case "rect": {
-                const { minX, maxX, minY, maxY } = getShapeBounds(shape);
+                const { minX, maxX, minY, maxY } = ub;
                 const inOuter =
-                    x >= minX - threshold &&
-                    x <= maxX + threshold &&
-                    y >= minY - threshold &&
-                    y <= maxY + threshold;
+                    lx >= minX - threshold &&
+                    lx <= maxX + threshold &&
+                    ly >= minY - threshold &&
+                    ly <= maxY + threshold;
                 if (!inOuter) break;
 
                 if (filled) return shape;
 
                 // Hollow rect: only hit the border, leave empty interior clickable for marquee
                 const inInner =
-                    x > minX + threshold &&
-                    x < maxX - threshold &&
-                    y > minY + threshold &&
-                    y < maxY - threshold;
+                    lx > minX + threshold &&
+                    lx < maxX - threshold &&
+                    ly > minY + threshold &&
+                    ly < maxY - threshold;
                 if (!inInner) {
                     return shape;
                 }
@@ -264,8 +398,8 @@ export const getShapeAtPosition = (
                 const outerRx = radiusX + threshold;
                 const outerRy = radiusY + threshold;
                 const inOuter =
-                    Math.pow((x - centerX) / outerRx, 2) +
-                        Math.pow((y - centerY) / outerRy, 2) <=
+                    Math.pow((lx - centerX) / outerRx, 2) +
+                        Math.pow((ly - centerY) / outerRy, 2) <=
                     1;
                 if (!inOuter) break;
 
@@ -278,8 +412,8 @@ export const getShapeAtPosition = (
                     return shape;
                 }
                 const inInner =
-                    Math.pow((x - centerX) / innerRx, 2) +
-                        Math.pow((y - centerY) / innerRy, 2) <
+                    Math.pow((lx - centerX) / innerRx, 2) +
+                        Math.pow((ly - centerY) / innerRy, 2) <
                     1;
                 if (!inInner) {
                     return shape;
@@ -301,13 +435,13 @@ export const getShapeAtPosition = (
                     [shape.startX, centerY, centerX, shape.startY],
                 ];
                 const onEdge = edges.some(
-                    ([x1, y1, x2, y2]) => distanceToSegment(x, y, x1, y1, x2, y2) <= threshold
+                    ([x1, y1, x2, y2]) => distanceToSegment(lx, ly, x1, y1, x2, y2) <= threshold
                 );
                 if (onEdge) return shape;
 
                 if (
                     filled &&
-                    Math.abs(x - centerX) / radiusX + Math.abs(y - centerY) / radiusY <= 1
+                    Math.abs(lx - centerX) / radiusX + Math.abs(ly - centerY) / radiusY <= 1
                 ) {
                     return shape;
                 }
@@ -322,12 +456,12 @@ export const getShapeAtPosition = (
                 const blY = shape.endY;
 
                 const onEdge =
-                    distanceToSegment(x, y, topX, topY, brX, brY) <= threshold ||
-                    distanceToSegment(x, y, brX, brY, blX, blY) <= threshold ||
-                    distanceToSegment(x, y, blX, blY, topX, topY) <= threshold;
+                    distanceToSegment(lx, ly, topX, topY, brX, brY) <= threshold ||
+                    distanceToSegment(lx, ly, brX, brY, blX, blY) <= threshold ||
+                    distanceToSegment(lx, ly, blX, blY, topX, topY) <= threshold;
                 if (onEdge) return shape;
 
-                if (filled && isPointInTriangle(x, y, topX, topY, brX, brY, blX, blY)) {
+                if (filled && isPointInTriangle(lx, ly, topX, topY, brX, brY, blX, blY)) {
                     return shape;
                 }
                 break;
@@ -335,8 +469,8 @@ export const getShapeAtPosition = (
             case "line":
             case "arrow": {
                 const dist = distanceToSegment(
-                    x,
-                    y,
+                    lx,
+                    ly,
                     shape.startX,
                     shape.startY,
                     shape.endX,
@@ -348,19 +482,19 @@ export const getShapeAtPosition = (
                 break;
             }
             case "freedraw": {
-                const { minX, maxX, minY, maxY } = getShapeBounds(shape);
+                const { minX, maxX, minY, maxY } = ub;
                 if (
-                    x < minX - threshold ||
-                    x > maxX + threshold ||
-                    y < minY - threshold ||
-                    y > maxY + threshold
+                    lx < minX - threshold ||
+                    lx > maxX + threshold ||
+                    ly < minY - threshold ||
+                    ly > maxY + threshold
                 ) {
                     break;
                 }
 
                 const pts = shape.points;
                 if (pts.length === 1) {
-                    if (Math.hypot(x - pts[0]!.x, y - pts[0]!.y) <= threshold) {
+                    if (Math.hypot(lx - pts[0]!.x, ly - pts[0]!.y) <= threshold) {
                         return shape;
                     }
                     break;
@@ -368,8 +502,8 @@ export const getShapeAtPosition = (
 
                 for (let j = 0; j < pts.length - 1; j++) {
                     const dist = distanceToSegment(
-                        x,
-                        y,
+                        lx,
+                        ly,
                         pts[j]!.x,
                         pts[j]!.y,
                         pts[j + 1]!.x,

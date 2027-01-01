@@ -5,12 +5,16 @@ import {
     getCombinedBounds,
     getResizeHandleAtPosition,
     getShapeAtPosition,
-    getShapeBounds,
+    getUnrotatedShapeBounds,
     HANDLE_SIZE,
     ResizeHandle,
+    ROTATE_HANDLE_OFFSET,
+    ROTATE_HANDLE_RADIUS,
+    rotatePoint,
     SELECTION_PADDING,
     getCursorForHandle,
     isPointInSelectionBox,
+    isPointOnRotationHandle,
 } from "@/utils/hitDetection";
 import {
     FillStyle,
@@ -108,6 +112,15 @@ const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 200;
 const FONT_STEP = 2;
 const ERASER_TRAIL_LIFETIME_MS = 300;
+const ROTATION_SNAP_RAD = Math.PI / 12; // 15 degrees
+
+function normalizeAngle(rad: number): number {
+    const twoPi = Math.PI * 2;
+    let a = rad % twoPi;
+    if (a < 0) a += twoPi;
+    if (a < 0.0001 || Math.abs(a - twoPi) < 0.0001) return 0;
+    return a;
+}
 
 export function getFontFamilyCSS(fontFamily?: FontFamily): string {
     switch (fontFamily) {
@@ -195,6 +208,7 @@ export class CanvasEngine {
         | "panning"
         | "moving"
         | "resizing"
+        | "rotating"
         | "drawing"
         | "erasing"
         | "marquee" = "none";
@@ -206,11 +220,15 @@ export class CanvasEngine {
     private lastClientY = 0;
     private isSpacePressed = false;
 
-    // Selection, resize, marquee, freedraw, eraser trail, text state
+    // Selection, resize, rotate, marquee, freedraw, eraser trail, text state
     private selectedIds: Set<string> = new Set();
     private actionSnapshot: Map<string, Shapes> = new Map();
     private activeHandle: ResizeHandle | null = null;
     private resizeInitialBounds: BoundingBox | null = null;
+    private resizeInitialAngle = 0;
+    private rotatePivot: Point | null = null;
+    private rotateStartPointerAngle = 0;
+    private currentRotationDelta = 0;
     private marqueeBox: BoundingBox | null = null;
     private marqueeBaseSelection: Set<string> = new Set();
     private currentFreedrawPoints: Point[] = [];
@@ -1367,7 +1385,11 @@ export class CanvasEngine {
         } else if (this.action === "erasing") {
             this.erasingIds.clear();
             this.eraserTrail = [];
-        } else if (this.action === "moving" || this.action === "resizing") {
+        } else if (
+            this.action === "moving" ||
+            this.action === "resizing" ||
+            this.action === "rotating"
+        ) {
             const restored: Shapes[] = [];
             for (const [id, snapshot] of this.actionSnapshot.entries()) {
                 const idx = this.shapes.findIndex((s) => s.id === id);
@@ -1388,6 +1410,9 @@ export class CanvasEngine {
             this.actionSnapshot.clear();
             this.activeHandle = null;
             this.resizeInitialBounds = null;
+            this.resizeInitialAngle = 0;
+            this.rotatePivot = null;
+            this.currentRotationDelta = 0;
         } else if (this.action === "marquee") {
             this.marqueeBox = null;
             this.marqueeBaseSelection.clear();
@@ -1417,6 +1442,45 @@ export class CanvasEngine {
         this.emitThrottledPreview(preview);
     }
 
+    private applyInteractiveRotation(worldX: number, worldY: number, shiftKey: boolean) {
+        if (!this.rotatePivot || this.selectedIds.size === 0) return;
+
+        const currentPointerAngle = Math.atan2(
+            worldY - this.rotatePivot.y,
+            worldX - this.rotatePivot.x
+        );
+        let delta = currentPointerAngle - this.rotateStartPointerAngle;
+
+        if (shiftKey) {
+            if (this.selectedIds.size === 1) {
+                const onlyId = Array.from(this.selectedIds)[0]!;
+                const orig = this.actionSnapshot.get(onlyId);
+                const origAngle = orig?.angle ?? 0;
+                const snapped = Math.round((origAngle + delta) / ROTATION_SNAP_RAD) * ROTATION_SNAP_RAD;
+                delta = snapped - origAngle;
+            } else {
+                delta = Math.round(delta / ROTATION_SNAP_RAD) * ROTATION_SNAP_RAD;
+            }
+        }
+
+        this.hasMoved = true;
+        this.currentRotationDelta = delta;
+
+        const rotatedShapes: Shapes[] = [];
+        for (const id of this.selectedIds) {
+            const orig = this.actionSnapshot.get(id);
+            if (!orig) continue;
+            const idx = this.shapes.findIndex((s) => s.id === id);
+            if (idx === -1) continue;
+            const rotated = rotateShapeAroundPivot(orig, this.rotatePivot, delta);
+            this.shapes[idx] = rotated;
+            rotatedShapes.push(rotated);
+        }
+
+        this.render();
+        this.emitThrottledMoves(rotatedShapes);
+    }
+
     private onKeyDown = (e: KeyboardEvent) => {
         if (
             e.target instanceof HTMLInputElement ||
@@ -1428,6 +1492,11 @@ export class CanvasEngine {
         if ((e.key === "Shift" || e.key === "Alt") && this.action === "drawing") {
             if (e.key === "Alt") e.preventDefault();
             this.refreshDrawingPreviewWithModifiers(e.shiftKey, e.altKey);
+            return;
+        }
+
+        if (e.key === "Shift" && this.action === "rotating") {
+            this.applyInteractiveRotation(this.cursorWorldX, this.cursorWorldY, true);
             return;
         }
 
@@ -1620,6 +1689,11 @@ export class CanvasEngine {
 
         if ((e.key === "Shift" || e.key === "Alt") && this.action === "drawing") {
             this.refreshDrawingPreviewWithModifiers(e.shiftKey, e.altKey);
+            return;
+        }
+
+        if (e.key === "Shift" && this.action === "rotating") {
+            this.applyInteractiveRotation(this.cursorWorldX, this.cursorWorldY, false);
         }
     };
 
@@ -1738,32 +1812,105 @@ export class CanvasEngine {
 
         if (this.tool === "selection") {
             const selected = this.getSelectedShapes();
-            const selectionBounds = getCombinedBounds(selected);
 
-            // 1. Check 8 resize handles (4 corners + 4 edges) on single OR multi-selection
-            if (selectionBounds) {
+            if (selected.length === 1) {
+                const only = selected[0]!;
+                const ub = getUnrotatedShapeBounds(only);
+                const cx = (ub.minX + ub.maxX) / 2;
+                const cy = (ub.minY + ub.maxY) / 2;
+                const angle = only.angle ?? 0;
+                const local = rotatePoint(world.x, world.y, cx, cy, -angle);
+
+                // 1A. Rotation handle (single shape)
+                if (isPointOnRotationHandle(local.x, local.y, ub, this.viewport.scale)) {
+                    this.action = "rotating";
+                    this.rotatePivot = { x: cx, y: cy };
+                    this.rotateStartPointerAngle = Math.atan2(world.y - cy, world.x - cx);
+                    this.currentRotationDelta = 0;
+                    this.captureActionSnapshot(selected);
+                    this.canvas.style.cursor = "grabbing";
+                    return;
+                }
+
+                // 1B. 8 resize handles (in shape's local rotated frame)
                 const handle = getResizeHandleAtPosition(
-                    world.x,
-                    world.y,
-                    selectionBounds,
+                    local.x,
+                    local.y,
+                    ub,
                     this.viewport.scale
                 );
                 if (handle) {
                     this.action = "resizing";
                     this.activeHandle = handle;
-                    this.resizeInitialBounds = { ...selectionBounds };
+                    this.resizeInitialBounds = { ...ub };
+                    this.resizeInitialAngle = angle;
                     this.captureActionSnapshot(selected);
                     return;
                 }
 
-                // 2. Clicking anywhere inside the active selection area drags the selection
+                // 2. Clicking anywhere inside the rotated selection area drags the shape
                 if (
                     !e.shiftKey &&
-                    isPointInSelectionBox(world.x, world.y, selectionBounds, this.viewport.scale)
+                    isPointInSelectionBox(local.x, local.y, ub, this.viewport.scale)
                 ) {
                     this.action = "moving";
                     this.captureActionSnapshot(selected);
                     return;
+                }
+            } else if (selected.length > 1) {
+                const selectionBounds = getCombinedBounds(selected);
+                if (selectionBounds) {
+                    const cx = (selectionBounds.minX + selectionBounds.maxX) / 2;
+                    const cy = (selectionBounds.minY + selectionBounds.maxY) / 2;
+
+                    // 1A. Rotation handle (multi-select group)
+                    if (
+                        isPointOnRotationHandle(
+                            world.x,
+                            world.y,
+                            selectionBounds,
+                            this.viewport.scale
+                        )
+                    ) {
+                        this.action = "rotating";
+                        this.rotatePivot = { x: cx, y: cy };
+                        this.rotateStartPointerAngle = Math.atan2(world.y - cy, world.x - cx);
+                        this.currentRotationDelta = 0;
+                        this.captureActionSnapshot(selected);
+                        this.canvas.style.cursor = "grabbing";
+                        return;
+                    }
+
+                    // 1B. 8 resize handles (group AABB)
+                    const handle = getResizeHandleAtPosition(
+                        world.x,
+                        world.y,
+                        selectionBounds,
+                        this.viewport.scale
+                    );
+                    if (handle) {
+                        this.action = "resizing";
+                        this.activeHandle = handle;
+                        this.resizeInitialBounds = { ...selectionBounds };
+                        this.resizeInitialAngle = 0;
+                        this.captureActionSnapshot(selected);
+                        return;
+                    }
+
+                    // 2. Clicking anywhere inside the group selection area drags the group
+                    if (
+                        !e.shiftKey &&
+                        isPointInSelectionBox(
+                            world.x,
+                            world.y,
+                            selectionBounds,
+                            this.viewport.scale
+                        )
+                    ) {
+                        this.action = "moving";
+                        this.captureActionSnapshot(selected);
+                        return;
+                    }
                 }
             }
 
@@ -1937,6 +2084,11 @@ export class CanvasEngine {
             return;
         }
 
+        if (this.action === "rotating" && this.rotatePivot && this.selectedIds.size > 0) {
+            this.applyInteractiveRotation(world.x, world.y, e.shiftKey);
+            return;
+        }
+
         if (
             this.action === "resizing" &&
             this.selectedIds.size > 0 &&
@@ -1945,6 +2097,8 @@ export class CanvasEngine {
         ) {
             this.hasMoved = true;
             const selected = this.getSelectedShapes();
+            const isSingle = selected.length === 1;
+
             for (const target of selected) {
                 const snapshot = this.actionSnapshot.get(target.id);
                 if (!snapshot) continue;
@@ -1953,9 +2107,11 @@ export class CanvasEngine {
                     target,
                     snapshot,
                     this.resizeInitialBounds,
+                    isSingle ? this.resizeInitialAngle : 0,
                     this.activeHandle,
                     world.x,
-                    world.y
+                    world.y,
+                    isSingle
                 );
             }
             this.render();
@@ -2030,7 +2186,11 @@ export class CanvasEngine {
             return;
         }
 
-        if (this.action === "moving" || this.action === "resizing") {
+        if (
+            this.action === "moving" ||
+            this.action === "resizing" ||
+            this.action === "rotating"
+        ) {
             if (this.hasMoved) {
                 const selected = this.getSelectedShapes();
                 const before = Array.from(this.actionSnapshot.values());
@@ -2040,9 +2200,14 @@ export class CanvasEngine {
             }
             this.actionSnapshot.clear();
             this.resizeInitialBounds = null;
+            this.resizeInitialAngle = 0;
+            this.rotatePivot = null;
+            this.currentRotationDelta = 0;
             this.action = "none";
             this.activeHandle = null;
             this.hasMoved = false;
+            this.updateHoverCursor(this.cursorWorldX, this.cursorWorldY);
+            this.render();
             return;
         }
 
@@ -2278,22 +2443,63 @@ export class CanvasEngine {
         }
 
         const selected = this.getSelectedShapes();
-        const selectionBounds = getCombinedBounds(selected);
-        if (selectionBounds) {
-            const handle = getResizeHandleAtPosition(
-                worldX,
-                worldY,
-                selectionBounds,
-                this.viewport.scale
-            );
-            if (handle) {
-                this.canvas.style.cursor = getCursorForHandle(handle);
+
+        if (selected.length === 1) {
+            const only = selected[0]!;
+            const ub = getUnrotatedShapeBounds(only);
+            const cx = (ub.minX + ub.maxX) / 2;
+            const cy = (ub.minY + ub.maxY) / 2;
+            const angle = only.angle ?? 0;
+            const local = rotatePoint(worldX, worldY, cx, cy, -angle);
+
+            if (isPointOnRotationHandle(local.x, local.y, ub, this.viewport.scale)) {
+                this.canvas.style.cursor = "grab";
                 return;
             }
-            // Anywhere inside the selection bounding box shows the move cursor
-            if (isPointInSelectionBox(worldX, worldY, selectionBounds, this.viewport.scale)) {
+            const handle = getResizeHandleAtPosition(local.x, local.y, ub, this.viewport.scale);
+            if (handle) {
+                this.canvas.style.cursor = getCursorForHandle(handle, angle);
+                return;
+            }
+            if (isPointInSelectionBox(local.x, local.y, ub, this.viewport.scale)) {
                 this.canvas.style.cursor = "move";
                 return;
+            }
+        } else if (selected.length > 1) {
+            const selectionBounds = getCombinedBounds(selected);
+            if (selectionBounds) {
+                if (
+                    isPointOnRotationHandle(
+                        worldX,
+                        worldY,
+                        selectionBounds,
+                        this.viewport.scale
+                    )
+                ) {
+                    this.canvas.style.cursor = "grab";
+                    return;
+                }
+                const handle = getResizeHandleAtPosition(
+                    worldX,
+                    worldY,
+                    selectionBounds,
+                    this.viewport.scale
+                );
+                if (handle) {
+                    this.canvas.style.cursor = getCursorForHandle(handle, 0);
+                    return;
+                }
+                if (
+                    isPointInSelectionBox(
+                        worldX,
+                        worldY,
+                        selectionBounds,
+                        this.viewport.scale
+                    )
+                ) {
+                    this.canvas.style.cursor = "move";
+                    return;
+                }
             }
         }
 
@@ -2386,7 +2592,7 @@ export class CanvasEngine {
             }
         }
 
-        // Remote collaborator selections (DASHED border + name tag) & marquee boxes
+        // Remote collaborator selections (rotated dashed border + horizontal name chip) & marquee boxes
         const padding = SELECTION_PADDING / scale;
         for (const presence of this.remotePresences.values()) {
             if (presence.selectedIds.length > 0) {
@@ -2401,16 +2607,26 @@ export class CanvasEngine {
                     ctx.setLineDash([6 / scale, 5 / scale]);
 
                     for (const s of remoteSelected) {
-                        const b = getShapeBounds(s);
+                        const ub = getUnrotatedShapeBounds(s);
+                        const angle = s.angle ?? 0;
+                        ctx.save();
+                        if (angle !== 0) {
+                            const cx = (ub.minX + ub.maxX) / 2;
+                            const cy = (ub.minY + ub.maxY) / 2;
+                            ctx.translate(cx, cy);
+                            ctx.rotate(angle);
+                            ctx.translate(-cx, -cy);
+                        }
                         ctx.strokeRect(
-                            b.minX - padding,
-                            b.minY - padding,
-                            b.maxX - b.minX + padding * 2,
-                            b.maxY - b.minY + padding * 2
+                            ub.minX - padding,
+                            ub.minY - padding,
+                            ub.maxX - ub.minX + padding * 2,
+                            ub.maxY - ub.minY + padding * 2
                         );
+                        ctx.restore();
                     }
 
-                    // Collaborator name chip on top-left of their selection
+                    // Collaborator name chip on top-left of world AABB
                     if (combined) {
                         ctx.setLineDash([]);
                         ctx.translate(combined.minX - padding, combined.minY - padding);
@@ -2444,59 +2660,136 @@ export class CanvasEngine {
             }
         }
 
-        // Local selection box
+        // Local selection box + 8 resize handles + rotation handle
         const selected = this.getSelectedShapes().filter((s) => s.id !== this.editingTextId);
-        const selectionBounds = getCombinedBounds(selected);
-        if (selectionBounds) {
+        if (selected.length > 0) {
             const handleSize = HANDLE_SIZE / scale;
-            const left = selectionBounds.minX - padding;
-            const top = selectionBounds.minY - padding;
-            const boxW = selectionBounds.maxX - selectionBounds.minX + padding * 2;
-            const boxH = selectionBounds.maxY - selectionBounds.minY + padding * 2;
+            const rotateOffset = ROTATE_HANDLE_OFFSET / scale;
+            const rotateRadius = ROTATE_HANDLE_RADIUS / scale;
 
-            ctx.save();
-            // Subtle individual outlines when multiple shapes are selected
-            if (selected.length > 1) {
-                ctx.setLineDash([4 / scale, 4 / scale]);
-                ctx.strokeStyle = "rgba(59, 130, 246, 0.5)";
-                ctx.lineWidth = 1 / scale;
-                for (const s of selected) {
-                    const b = getShapeBounds(s);
-                    ctx.strokeRect(
-                        b.minX - padding / 2,
-                        b.minY - padding / 2,
-                        b.maxX - b.minX + padding,
-                        b.maxY - b.minY + padding
-                    );
+            const isSingle = selected.length === 1;
+            const boxBounds = isSingle
+                ? getUnrotatedShapeBounds(selected[0]!)
+                : getCombinedBounds(selected);
+            const boxAngle = isSingle ? (selected[0]!.angle ?? 0) : 0;
+
+            if (boxBounds) {
+                const left = boxBounds.minX - padding;
+                const top = boxBounds.minY - padding;
+                const boxW = boxBounds.maxX - boxBounds.minX + padding * 2;
+                const boxH = boxBounds.maxY - boxBounds.minY + padding * 2;
+                const midX = left + boxW / 2;
+                const midY = top + boxH / 2;
+                const rotateY = top - rotateOffset;
+
+                ctx.save();
+
+                // Individual rotated dashed outlines when multiple shapes are selected
+                if (!isSingle) {
+                    ctx.setLineDash([4 / scale, 4 / scale]);
+                    ctx.strokeStyle = "rgba(59, 130, 246, 0.5)";
+                    ctx.lineWidth = 1 / scale;
+                    for (const s of selected) {
+                        const ub = getUnrotatedShapeBounds(s);
+                        const sAngle = s.angle ?? 0;
+                        ctx.save();
+                        if (sAngle !== 0) {
+                            const scx = (ub.minX + ub.maxX) / 2;
+                            const scy = (ub.minY + ub.maxY) / 2;
+                            ctx.translate(scx, scy);
+                            ctx.rotate(sAngle);
+                            ctx.translate(-scx, -scy);
+                        }
+                        ctx.strokeRect(
+                            ub.minX - padding / 2,
+                            ub.minY - padding / 2,
+                            ub.maxX - ub.minX + padding,
+                            ub.maxY - ub.minY + padding
+                        );
+                        ctx.restore();
+                    }
+                }
+
+                // Rotate the single-shape selection frame with the shape
+                if (boxAngle !== 0) {
+                    const cx = (boxBounds.minX + boxBounds.maxX) / 2;
+                    const cy = (boxBounds.minY + boxBounds.maxY) / 2;
+                    ctx.translate(cx, cy);
+                    ctx.rotate(boxAngle);
+                    ctx.translate(-cx, -cy);
+                }
+
+                // Outer solid selection frame
+                ctx.setLineDash([]);
+                ctx.strokeStyle = "#3b82f6";
+                ctx.lineWidth = 1.5 / scale;
+                ctx.strokeRect(left, top, boxW, boxH);
+
+                // Rotation stem + circular handle above top-center
+                ctx.beginPath();
+                ctx.moveTo(midX, top);
+                ctx.lineTo(midX, rotateY + rotateRadius);
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.arc(midX, rotateY, rotateRadius, 0, Math.PI * 2);
+                ctx.fillStyle = this.action === "rotating" ? "#3b82f6" : "#ffffff";
+                ctx.fill();
+                ctx.stroke();
+
+                // 4 corner handles + 4 edge midpoint handles
+                const handles = [
+                    [left, top],
+                    [left + boxW, top],
+                    [left, top + boxH],
+                    [left + boxW, top + boxH],
+                    [midX, top],
+                    [midX, top + boxH],
+                    [left, midY],
+                    [left + boxW, midY],
+                ];
+
+                ctx.fillStyle = "#ffffff";
+                for (const [hx, hy] of handles) {
+                    ctx.fillRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
+                    ctx.strokeRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
+                }
+
+                ctx.restore();
+
+                // Live horizontal degree badge while actively rotating
+                if (this.action === "rotating") {
+                    const displayRad = isSingle
+                        ? (selected[0]!.angle ?? 0)
+                        : normalizeAngle(this.currentRotationDelta);
+                    const deg = Math.round((displayRad * 180) / Math.PI) % 360;
+                    const label = `${deg}°`;
+
+                    const cx = (boxBounds.minX + boxBounds.maxX) / 2;
+                    const cy = (boxBounds.minY + boxBounds.maxY) / 2;
+                    const handleWorld = rotatePoint(midX, rotateY, cx, cy, boxAngle);
+
+                    ctx.save();
+                    ctx.translate(handleWorld.x, handleWorld.y);
+                    ctx.scale(1 / scale, 1 / scale);
+                    ctx.font = `600 11px ${getFontFamilyCSS("mono")}`;
+                    const pillW = ctx.measureText(label).width + 14;
+                    const pillH = 22;
+                    ctx.fillStyle = "#171717";
+                    ctx.strokeStyle = "#3b82f6";
+                    ctx.lineWidth = 1.2;
+                    ctx.beginPath();
+                    ctx.roundRect(-pillW / 2, -32, pillW, pillH, 6);
+                    ctx.fill();
+                    ctx.stroke();
+
+                    ctx.fillStyle = "#f5f5f5";
+                    ctx.textAlign = "center";
+                    ctx.textBaseline = "middle";
+                    ctx.fillText(label, 0, -21);
+                    ctx.restore();
                 }
             }
-
-            // Outer solid selection frame
-            ctx.setLineDash([]);
-            ctx.strokeStyle = "#3b82f6";
-            ctx.lineWidth = 1.5 / scale;
-            ctx.strokeRect(left, top, boxW, boxH);
-
-            // 4 corner handles + 4 edge midpoint handles
-            const midX = left + boxW / 2;
-            const midY = top + boxH / 2;
-            const handles = [
-                [left, top],
-                [left + boxW, top],
-                [left, top + boxH],
-                [left + boxW, top + boxH],
-                [midX, top],
-                [midX, top + boxH],
-                [left, midY],
-                [left + boxW, midY],
-            ];
-
-            ctx.fillStyle = "#ffffff";
-            for (const [hx, hy] of handles) {
-                ctx.fillRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
-                ctx.strokeRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
-            }
-            ctx.restore();
         }
 
         // Local marquee drag box
@@ -2604,6 +2897,17 @@ export function drawShape(
     theme: CanvasTheme = "dark"
 ) {
     ctx.save();
+
+    const angle = shape.angle ?? 0;
+    if (angle !== 0) {
+        const ub = getUnrotatedShapeBounds(shape);
+        const cx = (ub.minX + ub.maxX) / 2;
+        const cy = (ub.minY + ub.maxY) / 2;
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+        ctx.translate(-cx, -cy);
+    }
+
     const baseAlpha = isMarkedForErase ? 0.25 : (shape.opacity ?? 1);
     const fillAlpha = shape.fillStyle === "translucent" ? baseAlpha * 0.3 : baseAlpha;
 
@@ -2813,25 +3117,52 @@ function translateShape(shape: Shapes, dx: number, dy: number) {
     }
 }
 
+function rotateShapeAroundPivot(orig: Shapes, pivot: Point, deltaAngle: number): Shapes {
+    const copy = structuredClone(orig);
+    const origAngle = orig.angle ?? 0;
+    const ub = getUnrotatedShapeBounds(orig);
+    const cx = (ub.minX + ub.maxX) / 2;
+    const cy = (ub.minY + ub.maxY) / 2;
+
+    const newCenter = rotatePoint(cx, cy, pivot.x, pivot.y, deltaAngle);
+    translateShape(copy, newCenter.x - cx, newCenter.y - cy);
+    copy.angle = normalizeAngle(origAngle + deltaAngle);
+    return copy;
+}
+
 function resizeShapeFromSnapshot(
     ctx: CanvasRenderingContext2D,
     target: Shapes,
     orig: Shapes,
     initBounds: BoundingBox,
+    initAngle: number,
     handle: ResizeHandle,
     mouseX: number,
-    mouseY: number
+    mouseY: number,
+    isSingle: boolean
 ) {
+    const oldCx = (initBounds.minX + initBounds.maxX) / 2;
+    const oldCy = (initBounds.minY + initBounds.maxY) / 2;
+
+    // For a rotated single shape, transform mouse into the shape's local unrotated space
+    let effectiveMouseX = mouseX;
+    let effectiveMouseY = mouseY;
+    if (isSingle && initAngle !== 0) {
+        const localMouse = rotatePoint(mouseX, mouseY, oldCx, oldCy, -initAngle);
+        effectiveMouseX = localMouse.x;
+        effectiveMouseY = localMouse.y;
+    }
+
     // Allow x1 > x2 and y1 > y2 so dragging past the opposite edge flips smoothly
     let x1 = initBounds.minX;
     let x2 = initBounds.maxX;
     let y1 = initBounds.minY;
     let y2 = initBounds.maxY;
 
-    if (handle.includes("w")) x1 = mouseX;
-    if (handle.includes("e")) x2 = mouseX;
-    if (handle.includes("n")) y1 = mouseY;
-    if (handle.includes("s")) y2 = mouseY;
+    if (handle.includes("w")) x1 = effectiveMouseX;
+    if (handle.includes("e")) x2 = effectiveMouseX;
+    if (handle.includes("n")) y1 = effectiveMouseY;
+    if (handle.includes("s")) y2 = effectiveMouseY;
 
     const oldW = initBounds.maxX - initBounds.minX;
     const oldH = initBounds.maxY - initBounds.minY;
@@ -2840,6 +3171,89 @@ function resizeShapeFromSnapshot(
 
     const mapX = (px: number) => (oldW === 0 ? x1 : x1 + ((px - initBounds.minX) / oldW) * newW);
     const mapY = (py: number) => (oldH === 0 ? y1 : y1 + ((py - initBounds.minY) / oldH) * newH);
+
+    // Pin opposite edge in world space when resizing a rotated single shape
+    const applyRotatedAnchorCompensation = () => {
+        if (!isSingle || initAngle === 0) return;
+        const newUb = getUnrotatedShapeBounds(target);
+        const newLocalCx = (newUb.minX + newUb.maxX) / 2;
+        const newLocalCy = (newUb.minY + newUb.maxY) / 2;
+        const newWorldCenter = rotatePoint(newLocalCx, newLocalCy, oldCx, oldCy, initAngle);
+        translateShape(target, newWorldCenter.x - newLocalCx, newWorldCenter.y - newLocalCy);
+    };
+
+    // Multi-select group containing an already-rotated child: scale uniformly & keep center mapped
+    if (!isSingle && (orig.angle ?? 0) !== 0) {
+        const origUb = getUnrotatedShapeBounds(orig);
+        const origCx = (origUb.minX + origUb.maxX) / 2;
+        const origCy = (origUb.minY + origUb.maxY) / 2;
+        const nextCx = mapX(origCx);
+        const nextCy = mapY(origCy);
+
+        const sx = Math.abs(newW) / Math.max(oldW, 1);
+        const sy = Math.abs(newH) / Math.max(oldH, 1);
+        const scaleFactor =
+            handle === "e" || handle === "w"
+                ? sx
+                : handle === "n" || handle === "s"
+                  ? sy
+                  : (sx + sy) / 2;
+
+        const scalePoint = (px: number, py: number) => ({
+            x: nextCx + (px - origCx) * scaleFactor,
+            y: nextCy + (py - origCy) * scaleFactor,
+        });
+
+        const flippedOdd = (newW < 0) !== (newH < 0);
+        target.angle = flippedOdd ? normalizeAngle(-(orig.angle ?? 0)) : orig.angle;
+
+        if (target.type === "rect" && orig.type === "rect") {
+            const w = Math.abs(orig.width) * scaleFactor;
+            const h = Math.abs(orig.height) * scaleFactor;
+            target.startX = nextCx - w / 2;
+            target.startY = nextCy - h / 2;
+            target.width = w;
+            target.height = h;
+            return;
+        }
+        if (target.type === "text" && orig.type === "text") {
+            const nextFontSize = Math.max(
+                MIN_FONT_SIZE,
+                Math.min(MAX_FONT_SIZE, (orig.fontSize ?? DEFAULT_FONT_SIZE) * Math.max(scaleFactor, 0.1))
+            );
+            const { width, height } = measureTextBounds(
+                ctx,
+                orig.text,
+                nextFontSize,
+                orig.fontFamily ?? "sans"
+            );
+            target.fontSize = nextFontSize;
+            target.width = width;
+            target.height = height;
+            target.startX = nextCx - width / 2;
+            target.startY = nextCy - height / 2;
+            return;
+        }
+        if (target.type === "freedraw" && orig.type === "freedraw") {
+            target.points = orig.points.map((p) => scalePoint(p.x, p.y));
+            return;
+        }
+        if (
+            (target.type === "circle" && orig.type === "circle") ||
+            (target.type === "diamond" && orig.type === "diamond") ||
+            (target.type === "line" && orig.type === "line") ||
+            (target.type === "arrow" && orig.type === "arrow") ||
+            (target.type === "triangle" && orig.type === "triangle")
+        ) {
+            const p1 = scalePoint(orig.startX, orig.startY);
+            const p2 = scalePoint(orig.endX, orig.endY);
+            target.startX = p1.x;
+            target.startY = p1.y;
+            target.endX = p2.x;
+            target.endY = p2.y;
+            return;
+        }
+    }
 
     if (target.type === "rect" && orig.type === "rect") {
         const p1x = mapX(orig.startX);
@@ -2851,11 +3265,11 @@ function resizeShapeFromSnapshot(
         target.startY = Math.min(p1y, p2y);
         target.width = Math.abs(p2x - p1x);
         target.height = Math.abs(p2y - p1y);
+        applyRotatedAnchorCompensation();
         return;
     }
 
     if (target.type === "text" && orig.type === "text") {
-        // Scale font proportionally without mirroring characters backwards
         const ratio =
             handle === "e" || handle === "w"
                 ? Math.abs(newW) / Math.max(oldW, 1)
@@ -2876,13 +3290,7 @@ function resizeShapeFromSnapshot(
         target.width = width;
         target.height = height;
 
-        const isSingleTextResize =
-            Math.abs(orig.startX - initBounds.minX) < 0.01 &&
-            Math.abs(orig.startY - initBounds.minY) < 0.01 &&
-            Math.abs(orig.width - oldW) < 0.01 &&
-            Math.abs(orig.height - oldH) < 0.01;
-
-        if (isSingleTextResize) {
+        if (isSingle) {
             const flippedX = x2 < x1;
             const flippedY = y2 < y1;
 
@@ -2901,6 +3309,8 @@ function resizeShapeFromSnapshot(
             } else {
                 target.startY = orig.startY;
             }
+
+            applyRotatedAnchorCompensation();
             return;
         }
 
@@ -2919,6 +3329,7 @@ function resizeShapeFromSnapshot(
             x: mapX(p.x),
             y: mapY(p.y),
         }));
+        applyRotatedAnchorCompensation();
         return;
     }
 
@@ -2933,6 +3344,7 @@ function resizeShapeFromSnapshot(
         target.startY = mapY(orig.startY);
         target.endX = mapX(orig.endX);
         target.endY = mapY(orig.endY);
+        applyRotatedAnchorCompensation();
     }
 }
 
