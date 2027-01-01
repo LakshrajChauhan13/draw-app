@@ -1,168 +1,60 @@
 import { ShapeType } from "@/app/component/Canvas";
 import {
     BoundingBox,
-    isShapeContainedInBox,
     getCombinedBounds,
+    getCursorForHandle,
     getResizeHandleAtPosition,
     getShapeAtPosition,
     getUnrotatedShapeBounds,
-    HANDLE_SIZE,
-    ResizeHandle,
-    ROTATE_HANDLE_OFFSET,
-    ROTATE_HANDLE_RADIUS,
-    rotatePoint,
-    SELECTION_PADDING,
-    getCursorForHandle,
     isPointInSelectionBox,
     isPointOnRotationHandle,
+    isShapeContainedInBox,
+    ResizeHandle,
+    rotatePoint,
 } from "@/utils/hitDetection";
-import {
-    FillStyle,
-    FontFamily,
-    generateOrderKeyBetween,
-    Point,
-    Shapes,
-    StrokeStyle,
-    TextAlign,
-    ViewportSync,
-} from "@repo/common/types";
+import { generateOrderKeyBetween } from "@repo/common/types";
 import { SendMessage } from "react-use-websocket";
+import {
+    getOutermostGroupId,
+    measureTextBounds,
+    remapGroupIds,
+    resizeShapeFromSnapshot,
+    rotateShapeAroundPivot,
+    translateShape,
+} from "./geometry";
+import { drawShape, renderCanvasScene } from "./renderer";
+import {
+    CanvasTheme,
+    ContextMenuRequest,
+    DEFAULT_FONT_SIZE,
+    DEFAULT_SHAPE_STYLE,
+    ERASER_TRAIL_LIFETIME_MS,
+    EraserTrailPoint,
+    FONT_STEP,
+    FontFamily,
+    FRAME_THROTTLE_MS,
+    getColorForUser,
+    HistoryEntry,
+    MAX_FONT_SIZE,
+    MAX_HISTORY,
+    MAX_ZOOM,
+    MIN_FONT_SIZE,
+    MIN_ZOOM,
+    Point,
+    RemotePresence,
+    resolveThemeColor,
+    ROTATION_SNAP_RAD,
+    Shapes,
+    ShapeStyle,
+    TextAlign,
+    TextEditRequest,
+    Viewport,
+    ViewportSync,
+} from "./types";
 
-export type { FillStyle, FontFamily, Point, Shapes, StrokeStyle, TextAlign, ViewportSync };
-export type CanvasTheme = "dark" | "light";
-
-type EraserTrailPoint = { x: number; y: number; time: number };
-
-export interface RoomParticipant {
-    userId: string;
-    username: string;
-    color: string;
-}
-
-interface RemotePresence {
-    userId: string;
-    username: string;
-    color: string;
-    x: number | null;
-    y: number | null;
-    viewport: ViewportSync | null;
-    previewShape: Shapes | null;
-    selectedIds: string[];
-    marqueeBox: BoundingBox | null;
-    eraserTrail: EraserTrailPoint[];
-}
-
-export interface ShapeStyle {
-    strokeColor: string;
-    backgroundColor: string;
-    fillStyle: FillStyle;
-    strokeWidth: number;
-    strokeStyle: StrokeStyle;
-    opacity: number;
-    roundness: number;
-    fontSize: number;
-    fontFamily: FontFamily;
-    textAlign: TextAlign;
-}
-
-export const DEFAULT_SHAPE_STYLE: ShapeStyle = {
-    strokeColor: "#ffffff",
-    backgroundColor: "transparent",
-    fillStyle: "solid",
-    strokeWidth: 1.5,
-    strokeStyle: "solid",
-    opacity: 1,
-    roundness: 0,
-    fontSize: 20,
-    fontFamily: "sans",
-    textAlign: "left",
-};
-
-export interface Viewport {
-    offsetX: number;
-    offsetY: number;
-    scale: number;
-}
-
-export interface TextEditRequest {
-    shapeId: string | null;
-    worldX: number;
-    worldY: number;
-    screenX: number;
-    screenY: number;
-    initialText: string;
-    fontSize: number;
-    fontFamily: FontFamily;
-    textAlign: TextAlign;
-    color: string;
-}
-
-type HistoryEntry =
-    | { type: "add"; shapes: Shapes[] }
-    | { type: "delete"; shapes: Shapes[] }
-    | { type: "update"; before: Shapes[]; after: Shapes[] }
-    | { type: "reorder"; beforeIds: string[]; afterIds: string[] };
-
-const MIN_ZOOM = 0.1;
-const MAX_ZOOM = 5;
-const FRAME_THROTTLE_MS = 16; // 60fps pacing without flooding
-const MAX_HISTORY = 50;
-const DEFAULT_FONT_SIZE = 20;
-const MIN_FONT_SIZE = 10;
-const MAX_FONT_SIZE = 200;
-const FONT_STEP = 2;
-const ERASER_TRAIL_LIFETIME_MS = 300;
-const ROTATION_SNAP_RAD = Math.PI / 12; // 15 degrees
-
-function normalizeAngle(rad: number): number {
-    const twoPi = Math.PI * 2;
-    let a = rad % twoPi;
-    if (a < 0) a += twoPi;
-    if (a < 0.0001 || Math.abs(a - twoPi) < 0.0001) return 0;
-    return a;
-}
-
-export function getFontFamilyCSS(fontFamily?: FontFamily): string {
-    switch (fontFamily) {
-        case "hand":
-            return '"Comic Sans MS", "Segoe Print", "Bradley Hand", cursive';
-        case "mono":
-            return "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
-        default:
-            return "ui-sans-serif, system-ui, -apple-system, sans-serif";
-    }
-}
-
-const CURSOR_COLORS = [
-    "#ef4444",
-    "#f97316",
-    "#eab308",
-    "#22c55e",
-    "#06b6d4",
-    "#3b82f6",
-    "#a855f7",
-    "#ec4899",
-];
-
-export function getColorForUser(userId: string): string {
-    let hash = 0;
-    for (let i = 0; i < userId.length; i++) {
-        hash = (hash * 31 + userId.charCodeAt(i)) | 0;
-    }
-    return CURSOR_COLORS[Math.abs(hash) % CURSOR_COLORS.length]!;
-}
-
-function resolveThemeColor(color: string | undefined, theme: CanvasTheme): string {
-    const base = color ?? "#ffffff";
-    const lower = base.toLowerCase();
-    if (theme === "light" && (lower === "#ffffff" || lower === "#fff")) {
-        return "#111827";
-    }
-    if (theme === "dark" && (lower === "#000000" || lower === "#000" || lower === "#111827")) {
-        return "#ffffff";
-    }
-    return base;
-}
+// Re-export so all existing `@/draw` imports continue working untouched
+export * from "./types";
+export { drawShape } from "./renderer";
 
 export class CanvasEngine {
     private canvas: HTMLCanvasElement;
@@ -179,6 +71,7 @@ export class CanvasEngine {
     private onSelectionChange?: (selected: Shapes[]) => void;
     private onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
     private onFollowChange?: (userId: string | null) => void;
+    private onContextMenu?: (req: ContextMenuRequest | null) => void;
 
     private activeStyle: ShapeStyle = { ...DEFAULT_SHAPE_STYLE };
     private undoStack: HistoryEntry[] = [];
@@ -220,8 +113,9 @@ export class CanvasEngine {
     private lastClientY = 0;
     private isSpacePressed = false;
 
-    // Selection, resize, rotate, marquee, freedraw, eraser trail, text state
+    // Selection, grouping, resize, rotate, marquee, freedraw, eraser & text state
     private selectedIds: Set<string> = new Set();
+    private editingGroupId: string | null = null;
     private actionSnapshot: Map<string, Shapes> = new Map();
     private activeHandle: ResizeHandle | null = null;
     private resizeInitialBounds: BoundingBox | null = null;
@@ -256,6 +150,7 @@ export class CanvasEngine {
             onSelectionChange?: (selected: Shapes[]) => void;
             onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
             onFollowChange?: (userId: string | null) => void;
+            onContextMenu?: (req: ContextMenuRequest | null) => void;
         }
     ) {
         const ctx = canvas.getContext("2d");
@@ -279,6 +174,7 @@ export class CanvasEngine {
         this.onSelectionChange = callbacks?.onSelectionChange;
         this.onHistoryChange = callbacks?.onHistoryChange;
         this.onFollowChange = callbacks?.onFollowChange;
+        this.onContextMenu = callbacks?.onContextMenu;
 
         this.handleResize();
         this.attachListeners();
@@ -292,13 +188,158 @@ export class CanvasEngine {
         return this.roomRevision;
     }
 
-    // Exact pixel width for inline <textarea> so text never horizontally scrolls/shifts backwards
+    public hasClipboard(): boolean {
+        return this.clipboard.length > 0;
+    }
+
+    public areSelectedLocked(): boolean {
+        const selected = this.getSelectedShapes();
+        return selected.length > 0 && selected.every((s) => Boolean(s.locked));
+    }
+
+    public canGroupSelected(): boolean {
+        const selected = this.getSelectedShapes();
+        if (selected.length < 2 || selected.some((s) => s.locked)) return false;
+        const firstGroup = getOutermostGroupId(selected[0]!);
+        if (firstGroup && selected.every((s) => getOutermostGroupId(s) === firstGroup)) {
+            return false;
+        }
+        return true;
+    }
+
+    public canUngroupSelected(): boolean {
+        const selected = this.getSelectedShapes();
+        return selected.some(
+            (s) => !s.locked && Boolean(s.groupIds && s.groupIds.length > 0)
+        );
+    }
+
+    public groupSelected() {
+        if (this.isReadOnly || !this.canGroupSelected()) return;
+        const selected = this.getSelectedShapes().filter((s) => !s.locked);
+        if (selected.length < 2) return;
+
+        const before = selected.map((s) => structuredClone(s));
+        const newGroupId = crypto.randomUUID();
+        for (const s of selected) {
+            s.groupIds = [...(s.groupIds ?? []), newGroupId];
+        }
+        const after = selected.map((s) => structuredClone(s));
+
+        this.editingGroupId = null;
+        this.pushHistory({ type: "update", before, after });
+        this.emitCommittedUpdates(selected);
+        this.notifySelectionChange();
+        this.render();
+    }
+
+    public ungroupSelected() {
+        if (this.isReadOnly || !this.canUngroupSelected()) return;
+        const selected = this.getSelectedShapes().filter(
+            (s) => !s.locked && s.groupIds && s.groupIds.length > 0
+        );
+        if (selected.length === 0) return;
+
+        const groupsToDissolve = new Set<string>();
+        for (const s of selected) {
+            const gid = getOutermostGroupId(s);
+            if (gid) groupsToDissolve.add(gid);
+        }
+
+        const affected = this.shapes.filter(
+            (s) =>
+                !s.locked &&
+                Boolean(s.groupIds?.some((gid) => groupsToDissolve.has(gid)))
+        );
+        if (affected.length === 0) return;
+
+        const before = affected.map((s) => structuredClone(s));
+        for (const s of affected) {
+            const nextIds = (s.groupIds ?? []).filter((gid) => !groupsToDissolve.has(gid));
+            s.groupIds = nextIds.length > 0 ? nextIds : undefined;
+        }
+        const after = affected.map((s) => structuredClone(s));
+
+        this.editingGroupId = null;
+        this.pushHistory({ type: "update", before, after });
+        this.emitCommittedUpdates(affected);
+        this.notifySelectionChange();
+        this.render();
+    }
+
+    public toggleLockSelected() {
+        if (this.isReadOnly || this.selectedIds.size === 0) return;
+        const selected = this.getSelectedShapes();
+        if (selected.length === 0) return;
+
+        const nextLocked = !selected.every((s) => Boolean(s.locked));
+        const before = selected.map((s) => structuredClone(s));
+        for (const s of selected) {
+            s.locked = nextLocked;
+        }
+        const after = selected.map((s) => structuredClone(s));
+
+        this.pushHistory({ type: "update", before, after });
+        this.emitCommittedUpdates(selected);
+        this.notifySelectionChange();
+        this.updateHoverCursor(this.cursorWorldX, this.cursorWorldY);
+        this.render();
+    }
+
+    public copySelected() {
+        if (this.selectedIds.size === 0) return;
+        this.clipboard = this.getSelectedShapes().map((s) => structuredClone(s));
+    }
+
+    public pasteAt(worldX?: number, worldY?: number) {
+        if (this.isReadOnly || this.clipboard.length === 0) return;
+        const targetX = worldX ?? this.cursorWorldX;
+        const targetY = worldY ?? this.cursorWorldY;
+        const bounds = getCombinedBounds(this.clipboard);
+        let dx = 20;
+        let dy = 20;
+        if (bounds) {
+            dx = targetX - (bounds.minX + bounds.maxX) / 2;
+            dy = targetY - (bounds.minY + bounds.maxY) / 2;
+        }
+
+        const pasted = this.clipboard.map((s) => structuredClone(s));
+        remapGroupIds(pasted);
+        for (const copy of pasted) {
+            copy.id = crypto.randomUUID();
+            copy.version = undefined;
+            copy.locked = false;
+            copy.orderKey = this.getNextTopOrderKey();
+            translateShape(copy, dx, dy);
+            this.shapes.push(copy);
+        }
+
+        this.editingGroupId = null;
+        this.selectedIds = new Set(pasted.map((p) => p.id));
+        this.pushHistory({ type: "add", shapes: pasted.map((p) => structuredClone(p)) });
+        for (const p of pasted) {
+            this.sendMessage(
+                JSON.stringify({ type: "draw", opId: crypto.randomUUID(), payload: { shape: p } })
+            );
+        }
+        this.switchToSelectionTool();
+        this.notifySelectionChange();
+        this.render();
+    }
+
+    public selectAll() {
+        this.editingGroupId = null;
+        this.switchToSelectionTool();
+        this.selectedIds = new Set(this.shapes.map((s) => s.id));
+        this.notifySelectionChange();
+        this.render();
+    }
+
     public measureTextBoxWidth(text: string, fontSize: number, fontFamily: FontFamily): number {
         const { width } = measureTextBounds(this.ctx, text || "M", fontSize, fontFamily);
         return Math.ceil((width + fontSize * 1.2) * this.viewport.scale);
     }
 
-    // Live keystroke preview broadcast for collaborators
     public emitLiveTextPreview(
         shapeId: string | null,
         rawText: string,
@@ -311,9 +352,7 @@ export class CanvasEngine {
         if (this.isReadOnly) return;
 
         if (!rawText.trim()) {
-            if (!shapeId) {
-                this.sendMessage(JSON.stringify({ type: "clear-preview" }));
-            }
+            if (!shapeId) this.sendMessage(JSON.stringify({ type: "clear-preview" }));
             return;
         }
 
@@ -332,10 +371,7 @@ export class CanvasEngine {
                     height,
                 };
                 this.sendMessage(
-                    JSON.stringify({
-                        type: "shape-moving",
-                        payload: { shape: liveCopy },
-                    })
+                    JSON.stringify({ type: "shape-moving", payload: { shape: liveCopy } })
                 );
             }
             return;
@@ -356,12 +392,7 @@ export class CanvasEngine {
             opacity: this.activeStyle.opacity,
         };
 
-        this.sendMessage(
-            JSON.stringify({
-                type: "draw-preview",
-                payload: { previewShape },
-            })
-        );
+        this.sendMessage(JSON.stringify({ type: "draw-preview", payload: { previewShape } }));
     }
 
     public handleAck(payload: {
@@ -375,9 +406,7 @@ export class CanvasEngine {
         }
         if (payload.shapeId && payload.version !== undefined) {
             const target = this.shapes.find((s) => s.id === payload.shapeId);
-            if (target) {
-                target.version = payload.version;
-            }
+            if (target) target.version = payload.version;
         }
     }
 
@@ -410,44 +439,6 @@ export class CanvasEngine {
         }
     }
 
-    private stopFollowing() {
-        if (this.followingUserId !== null) {
-            this.followingUserId = null;
-            this.onFollowChange?.(null);
-        }
-    }
-
-    private getOrCreatePresence(userId: string, username?: string): RemotePresence {
-        let p = this.remotePresences.get(userId);
-        if (!p) {
-            p = {
-                userId,
-                username: username || "Guest",
-                color: getColorForUser(userId),
-                x: null,
-                y: null,
-                viewport: null,
-                previewShape: null,
-                selectedIds: [],
-                marqueeBox: null,
-                eraserTrail: [],
-            };
-            this.remotePresences.set(userId, p);
-        } else if (username) {
-            p.username = username;
-        }
-        return p;
-    }
-
-    private applyFollowedViewport(vp: ViewportSync) {
-        const clampedScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, vp.scale));
-        this.viewport.scale = clampedScale;
-        this.viewport.offsetX = window.innerWidth / 2 - vp.centerX * clampedScale;
-        this.viewport.offsetY = window.innerHeight / 2 - vp.centerY * clampedScale;
-        this.onZoomChange?.(clampedScale);
-        this.render();
-    }
-
     public updateRemoteCursor(
         userId: string,
         username: string,
@@ -458,9 +449,7 @@ export class CanvasEngine {
         const presence = this.getOrCreatePresence(userId, username);
         presence.x = x;
         presence.y = y;
-        if (viewport) {
-            presence.viewport = viewport;
-        }
+        if (viewport) presence.viewport = viewport;
 
         if (this.followingUserId === userId) {
             if (presence.viewport) {
@@ -470,7 +459,6 @@ export class CanvasEngine {
             this.viewport.offsetX = window.innerWidth / 2 - x * this.viewport.scale;
             this.viewport.offsetY = window.innerHeight / 2 - y * this.viewport.scale;
         }
-
         this.render();
     }
 
@@ -484,12 +472,8 @@ export class CanvasEngine {
     }) {
         const presence = this.getOrCreatePresence(payload.userId, payload.username);
 
-        if (payload.selectedIds !== undefined) {
-            presence.selectedIds = payload.selectedIds;
-        }
-        if (payload.marqueeBox !== undefined) {
-            presence.marqueeBox = payload.marqueeBox;
-        }
+        if (payload.selectedIds !== undefined) presence.selectedIds = payload.selectedIds;
+        if (payload.marqueeBox !== undefined) presence.marqueeBox = payload.marqueeBox;
         if (payload.eraserPoint !== undefined && payload.eraserPoint !== null) {
             presence.x = payload.eraserPoint.x;
             presence.y = payload.eraserPoint.y;
@@ -507,15 +491,12 @@ export class CanvasEngine {
                 return;
             }
         }
-
         this.render();
     }
 
     public removeRemoteCursor(userId: string) {
         if (this.remotePresences.delete(userId)) {
-            if (this.followingUserId === userId) {
-                this.stopFollowing();
-            }
+            if (this.followingUserId === userId) this.stopFollowing();
             this.render();
         }
     }
@@ -570,7 +551,6 @@ export class CanvasEngine {
 
     public importShapes(imported: Shapes[]) {
         if (this.isReadOnly || imported.length === 0) return;
-
         const prepared = imported.map((s) => {
             const copy = structuredClone(s);
             copy.orderKey = this.getNextTopOrderKey();
@@ -582,11 +562,7 @@ export class CanvasEngine {
         this.pushHistory({ type: "add", shapes: prepared.map((s) => structuredClone(s)) });
         for (const shape of prepared) {
             this.sendMessage(
-                JSON.stringify({
-                    type: "draw",
-                    opId: crypto.randomUUID(),
-                    payload: { shape },
-                })
+                JSON.stringify({ type: "draw", opId: crypto.randomUUID(), payload: { shape } })
             );
         }
         this.switchToSelectionTool();
@@ -596,8 +572,7 @@ export class CanvasEngine {
 
     public updateStyle(patch: Partial<ShapeStyle>) {
         this.activeStyle = { ...this.activeStyle, ...patch };
-
-        const selected = this.getSelectedShapes();
+        const selected = this.getSelectedShapes().filter((s) => !s.locked);
         if (selected.length === 0 || this.isReadOnly) return;
 
         const before = selected.map((s) => structuredClone(s));
@@ -620,9 +595,7 @@ export class CanvasEngine {
                     s.fontFamily = patch.fontFamily;
                     needsRemeasure = true;
                 }
-                if (patch.textAlign !== undefined) {
-                    s.textAlign = patch.textAlign;
-                }
+                if (patch.textAlign !== undefined) s.textAlign = patch.textAlign;
                 if (needsRemeasure) {
                     const { width, height } = measureTextBounds(
                         this.ctx,
@@ -639,7 +612,6 @@ export class CanvasEngine {
 
         this.pushHistory({ type: "update", before, after });
         this.emitCommittedUpdates(selected);
-
         this.notifySelectionChange();
         this.render();
     }
@@ -773,41 +745,43 @@ export class CanvasEngine {
         const selected = this.getSelectedShapes();
         if (selected.length === 0) return;
 
-        const clones = selected.map((s) => {
-            const copy = structuredClone(s);
+        const clones = selected.map((s) => structuredClone(s));
+        remapGroupIds(clones);
+        for (const copy of clones) {
             copy.id = crypto.randomUUID();
             copy.version = undefined;
+            copy.locked = false;
             copy.orderKey = this.getNextTopOrderKey();
             translateShape(copy, 20, 20);
             this.shapes.push(copy);
-            return copy;
-        });
+        }
 
+        this.editingGroupId = null;
         this.selectedIds = new Set(clones.map((c) => c.id));
         this.pushHistory({ type: "add", shapes: clones.map((c) => structuredClone(c)) });
 
         for (const c of clones) {
             this.sendMessage(
-                JSON.stringify({
-                    type: "draw",
-                    opId: crypto.randomUUID(),
-                    payload: { shape: c },
-                })
+                JSON.stringify({ type: "draw", opId: crypto.randomUUID(), payload: { shape: c } })
             );
         }
-
         this.notifySelectionChange();
         this.render();
     }
 
     public deleteSelected() {
         if (this.isReadOnly || this.selectedIds.size === 0) return;
-        const toDelete = this.getSelectedShapes().map((s) => structuredClone(s));
-        const idsToDelete = toDelete.map((s) => s.id);
+        const toDelete = this.getSelectedShapes()
+            .filter((s) => !s.locked)
+            .map((s) => structuredClone(s));
+        if (toDelete.length === 0) return;
 
-        this.shapes = this.shapes.filter((s) => !this.selectedIds.has(s.id));
-        this.clearSelection();
+        const idsToDelete = new Set(toDelete.map((s) => s.id));
+        this.shapes = this.shapes.filter((s) => !idsToDelete.has(s.id));
+        idsToDelete.forEach((id) => this.selectedIds.delete(id));
+        this.editingGroupId = null;
         this.pushHistory({ type: "delete", shapes: toDelete });
+        this.notifySelectionChange();
         this.render();
 
         for (const shapeId of idsToDelete) {
@@ -823,10 +797,17 @@ export class CanvasEngine {
 
     public bringToFront() {
         if (this.isReadOnly || this.selectedIds.size === 0) return;
+        const unlockedIds = new Set(
+            this.getSelectedShapes()
+                .filter((s) => !s.locked)
+                .map((s) => s.id)
+        );
+        if (unlockedIds.size === 0) return;
+
         this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
-        const unselected = this.shapes.filter((s) => !this.selectedIds.has(s.id));
-        const selected = this.shapes.filter((s) => this.selectedIds.has(s.id));
+        const unselected = this.shapes.filter((s) => !unlockedIds.has(s.id));
+        const selected = this.shapes.filter((s) => unlockedIds.has(s.id));
 
         let prevKey =
             unselected.length > 0 ? unselected[unselected.length - 1]!.orderKey ?? null : null;
@@ -835,17 +816,23 @@ export class CanvasEngine {
             prevKey = s.orderKey;
             this.emitReorder(s);
         }
-
         this.shapes = [...unselected, ...selected];
         this.recordReorder(beforeIds);
     }
 
     public sendToBack() {
         if (this.isReadOnly || this.selectedIds.size === 0) return;
+        const unlockedIds = new Set(
+            this.getSelectedShapes()
+                .filter((s) => !s.locked)
+                .map((s) => s.id)
+        );
+        if (unlockedIds.size === 0) return;
+
         this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
-        const selected = this.shapes.filter((s) => this.selectedIds.has(s.id));
-        const unselected = this.shapes.filter((s) => !this.selectedIds.has(s.id));
+        const selected = this.shapes.filter((s) => unlockedIds.has(s.id));
+        const unselected = this.shapes.filter((s) => !unlockedIds.has(s.id));
 
         const nextKey = unselected.length > 0 ? unselected[0]!.orderKey ?? null : null;
         let prevKey: string | null = null;
@@ -854,27 +841,29 @@ export class CanvasEngine {
             prevKey = s.orderKey;
             this.emitReorder(s);
         }
-
         this.shapes = [...selected, ...unselected];
         this.recordReorder(beforeIds);
     }
 
     public bringForward() {
         if (this.isReadOnly || this.selectedIds.size === 0) return;
+        const unlockedIds = new Set(
+            this.getSelectedShapes()
+                .filter((s) => !s.locked)
+                .map((s) => s.id)
+        );
+        if (unlockedIds.size === 0) return;
+
         this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
         const moved: Shapes[] = [];
 
         for (let i = this.shapes.length - 2; i >= 0; i--) {
-            if (
-                this.selectedIds.has(this.shapes[i]!.id) &&
-                !this.selectedIds.has(this.shapes[i + 1]!.id)
-            ) {
+            if (unlockedIds.has(this.shapes[i]!.id) && !unlockedIds.has(this.shapes[i + 1]!.id)) {
                 [this.shapes[i], this.shapes[i + 1]] = [this.shapes[i + 1]!, this.shapes[i]!];
                 moved.push(this.shapes[i + 1]!);
             }
         }
-
         for (const s of moved) {
             const idx = this.shapes.indexOf(s);
             const prevKey = idx > 0 ? this.shapes[idx - 1]!.orderKey ?? null : null;
@@ -883,26 +872,28 @@ export class CanvasEngine {
             s.orderKey = generateOrderKeyBetween(prevKey, nextKey);
             this.emitReorder(s);
         }
-
         this.recordReorder(beforeIds);
     }
 
     public sendBackward() {
         if (this.isReadOnly || this.selectedIds.size === 0) return;
+        const unlockedIds = new Set(
+            this.getSelectedShapes()
+                .filter((s) => !s.locked)
+                .map((s) => s.id)
+        );
+        if (unlockedIds.size === 0) return;
+
         this.ensureOrderKeys();
         const beforeIds = this.shapes.map((s) => s.id);
         const moved: Shapes[] = [];
 
         for (let i = 1; i < this.shapes.length; i++) {
-            if (
-                this.selectedIds.has(this.shapes[i]!.id) &&
-                !this.selectedIds.has(this.shapes[i - 1]!.id)
-            ) {
+            if (unlockedIds.has(this.shapes[i]!.id) && !unlockedIds.has(this.shapes[i - 1]!.id)) {
                 [this.shapes[i], this.shapes[i - 1]] = [this.shapes[i - 1]!, this.shapes[i]!];
                 moved.push(this.shapes[i - 1]!);
             }
         }
-
         for (const s of moved) {
             const idx = this.shapes.indexOf(s);
             const prevKey = idx > 0 ? this.shapes[idx - 1]!.orderKey ?? null : null;
@@ -911,7 +902,6 @@ export class CanvasEngine {
             s.orderKey = generateOrderKeyBetween(prevKey, nextKey);
             this.emitReorder(s);
         }
-
         this.recordReorder(beforeIds);
     }
 
@@ -1004,24 +994,19 @@ export class CanvasEngine {
         this.pushHistory({ type: "add", shapes: [structuredClone(newShape)] });
         this.render();
         this.sendMessage(
-            JSON.stringify({
-                type: "draw",
-                opId: crypto.randomUUID(),
-                payload: { shape: newShape },
-            })
+            JSON.stringify({ type: "draw", opId: crypto.randomUUID(), payload: { shape: newShape } })
         );
     }
+
+    // --- REMOTE SHAPE MUTATIONS ---
 
     public addRemoteShape(shape: Shapes, roomRevision?: number) {
         if (roomRevision !== undefined && roomRevision > this.roomRevision) {
             this.roomRevision = roomRevision;
         }
         const existingIdx = this.shapes.findIndex((s) => s.id === shape.id);
-        if (existingIdx !== -1) {
-            this.shapes[existingIdx] = shape;
-        } else {
-            this.shapes.push(shape);
-        }
+        if (existingIdx !== -1) this.shapes[existingIdx] = shape;
+        else this.shapes.push(shape);
         this.sortShapesByOrderKey();
         this.render();
     }
@@ -1033,9 +1018,7 @@ export class CanvasEngine {
         const idx = this.shapes.findIndex((s) => s.id === updatedShape.id);
         if (idx !== -1) {
             this.shapes[idx] = updatedShape;
-            if (updatedShape.orderKey) {
-                this.sortShapesByOrderKey();
-            }
+            if (updatedShape.orderKey) this.sortShapesByOrderKey();
             if (this.selectedIds.has(updatedShape.id)) {
                 this.onSelectionChange?.(this.getSelectedShapes().map((s) => ({ ...s })));
             }
@@ -1047,7 +1030,6 @@ export class CanvasEngine {
         if (roomRevision !== undefined && roomRevision > this.roomRevision) {
             this.roomRevision = roomRevision;
         }
-
         let orderChanged = false;
         let selectionAffected = false;
         const byId = new Map(updatedShapes.map((s) => [s.id, s]));
@@ -1060,7 +1042,6 @@ export class CanvasEngine {
                 if (this.selectedIds.has(next.id)) selectionAffected = true;
             }
         }
-
         if (orderChanged) this.sortShapesByOrderKey();
         if (selectionAffected) {
             this.onSelectionChange?.(this.getSelectedShapes().map((s) => ({ ...s })));
@@ -1092,9 +1073,7 @@ export class CanvasEngine {
         const idx = this.shapes.findIndex((s) => s.id === shapeId);
         if (idx !== -1) {
             this.shapes.splice(idx, 1);
-            if (this.selectedIds.delete(shapeId)) {
-                this.notifySelectionChange();
-            }
+            if (this.selectedIds.delete(shapeId)) this.notifySelectionChange();
             this.render();
         }
     }
@@ -1126,6 +1105,7 @@ export class CanvasEngine {
     public destroy() {
         this.canvas.removeEventListener("pointerdown", this.onPointerDown);
         this.canvas.removeEventListener("dblclick", this.onDoubleClick);
+        this.canvas.removeEventListener("contextmenu", this.onContextMenuEvent);
         window.removeEventListener("pointermove", this.onPointerMove);
         window.removeEventListener("pointerup", this.onPointerUp);
         window.removeEventListener("pointercancel", this.onPointerUp);
@@ -1133,12 +1113,68 @@ export class CanvasEngine {
         window.removeEventListener("keydown", this.onKeyDown);
         window.removeEventListener("keyup", this.onKeyUp);
         window.removeEventListener("resize", this.handleResize);
-        if (this.eraserRafId !== null) {
-            cancelAnimationFrame(this.eraserRafId);
+        if (this.eraserRafId !== null) cancelAnimationFrame(this.eraserRafId);
+    }
+
+    public render() {
+        renderCanvasScene(this.ctx, {
+            viewport: this.viewport,
+            dpr: this.dpr,
+            theme: this.theme,
+            showGrid: this.showGrid,
+            shapes: this.shapes,
+            editingTextId: this.editingTextId,
+            erasingIds: this.erasingIds,
+            localPreview: this.localPreview,
+            selectedShapes: this.getSelectedShapes(),
+            editingGroupId: this.editingGroupId,
+            isRotating: this.action === "rotating",
+            currentRotationDelta: this.currentRotationDelta,
+            marqueeBox: this.marqueeBox,
+            eraserTrail: this.eraserTrail,
+            remotePresences: this.remotePresences,
+        });
+    }
+
+    // --- PRIVATE HELPERS ---
+
+    private stopFollowing() {
+        if (this.followingUserId !== null) {
+            this.followingUserId = null;
+            this.onFollowChange?.(null);
         }
     }
 
-    // --- PRESENCE, HISTORY, ORDER KEY & SELECTION HELPERS ---
+    private getOrCreatePresence(userId: string, username?: string): RemotePresence {
+        let p = this.remotePresences.get(userId);
+        if (!p) {
+            p = {
+                userId,
+                username: username || "Guest",
+                color: getColorForUser(userId),
+                x: null,
+                y: null,
+                viewport: null,
+                previewShape: null,
+                selectedIds: [],
+                marqueeBox: null,
+                eraserTrail: [],
+            };
+            this.remotePresences.set(userId, p);
+        } else if (username) {
+            p.username = username;
+        }
+        return p;
+    }
+
+    private applyFollowedViewport(vp: ViewportSync) {
+        const clampedScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, vp.scale));
+        this.viewport.scale = clampedScale;
+        this.viewport.offsetX = window.innerWidth / 2 - vp.centerX * clampedScale;
+        this.viewport.offsetY = window.innerHeight / 2 - vp.centerY * clampedScale;
+        this.onZoomChange?.(clampedScale);
+        this.render();
+    }
 
     private getViewportSync(): ViewportSync {
         return {
@@ -1154,12 +1190,7 @@ export class CanvasEngine {
         eraserPoint?: Point | null;
         viewport?: ViewportSync;
     }) {
-        this.sendMessage(
-            JSON.stringify({
-                type: "presence-update",
-                payload,
-            })
-        );
+        this.sendMessage(JSON.stringify({ type: "presence-update", payload }));
     }
 
     private emitThrottledViewport() {
@@ -1188,6 +1219,17 @@ export class CanvasEngine {
                 })
             );
         }
+    }
+
+    // Expands a clicked shape into all siblings of its outermost group (unless editing inside that group)
+    private resolveSelectionGroupIds(hit: Shapes): string[] {
+        const outerGroup = getOutermostGroupId(hit);
+        if (!outerGroup || outerGroup === this.editingGroupId) {
+            return [hit.id];
+        }
+        return this.shapes
+            .filter((s) => s.groupIds?.includes(outerGroup))
+            .map((s) => s.id);
     }
 
     private ensureOrderKeys() {
@@ -1242,9 +1284,7 @@ export class CanvasEngine {
 
     private pushHistory(entry: HistoryEntry) {
         this.undoStack.push(entry);
-        if (this.undoStack.length > MAX_HISTORY) {
-            this.undoStack.shift();
-        }
+        if (this.undoStack.length > MAX_HISTORY) this.undoStack.shift();
         this.redoStack = [];
         this.notifyHistoryChange();
     }
@@ -1260,6 +1300,7 @@ export class CanvasEngine {
     }
 
     private clearSelection() {
+        this.editingGroupId = null;
         if (this.selectedIds.size > 0) {
             this.selectedIds.clear();
             this.notifySelectionChange();
@@ -1268,8 +1309,7 @@ export class CanvasEngine {
 
     private recordReorder(beforeIds: string[]) {
         const afterIds = this.shapes.map((s) => s.id);
-        const changed = beforeIds.some((id, idx) => id !== afterIds[idx]);
-        if (changed) {
+        if (beforeIds.some((id, idx) => id !== afterIds[idx])) {
             this.pushHistory({ type: "reorder", beforeIds, afterIds });
             this.render();
         }
@@ -1285,21 +1325,15 @@ export class CanvasEngine {
                 byId.delete(id);
             }
         }
-        for (const leftover of byId.values()) {
-            ordered.push(leftover);
-        }
+        for (const leftover of byId.values()) ordered.push(leftover);
         this.shapes = ordered;
     }
 
-    // --- COORDINATE CONVERSION ---
-
     private screenToWorld(clientX: number, clientY: number) {
         const rect = this.canvas.getBoundingClientRect();
-        const screenX = clientX - rect.left;
-        const screenY = clientY - rect.top;
         return {
-            x: (screenX - this.viewport.offsetX) / this.viewport.scale,
-            y: (screenY - this.viewport.offsetY) / this.viewport.scale,
+            x: (clientX - rect.left - this.viewport.offsetX) / this.viewport.scale,
+            y: (clientY - rect.top - this.viewport.offsetY) / this.viewport.scale,
         };
     }
 
@@ -1335,6 +1369,7 @@ export class CanvasEngine {
     private attachListeners() {
         this.canvas.addEventListener("pointerdown", this.onPointerDown);
         this.canvas.addEventListener("dblclick", this.onDoubleClick);
+        this.canvas.addEventListener("contextmenu", this.onContextMenuEvent);
         window.addEventListener("pointermove", this.onPointerMove);
         window.addEventListener("pointerup", this.onPointerUp);
         window.addEventListener("pointercancel", this.onPointerUp);
@@ -1348,19 +1383,81 @@ export class CanvasEngine {
         this.dpr = window.devicePixelRatio || 1;
         this.canvas.width = Math.floor(window.innerWidth * this.dpr);
         this.canvas.height = Math.floor(window.innerHeight * this.dpr);
+        this.onContextMenu?.(null);
         this.render();
+    };
+
+    private onContextMenuEvent = (e: MouseEvent) => {
+        e.preventDefault();
+        if (document.activeElement instanceof HTMLTextAreaElement) {
+            document.activeElement.blur();
+        }
+
+        const world = this.screenToWorld(e.clientX, e.clientY);
+
+        if (!this.isReadOnly) {
+            const selected = this.getSelectedShapes();
+            let insideActiveSelection = false;
+
+            if (selected.length === 1) {
+                const only = selected[0]!;
+                const ub = getUnrotatedShapeBounds(only);
+                const cx = (ub.minX + ub.maxX) / 2;
+                const cy = (ub.minY + ub.maxY) / 2;
+                const local = rotatePoint(world.x, world.y, cx, cy, -(only.angle ?? 0));
+                insideActiveSelection = isPointInSelectionBox(
+                    local.x,
+                    local.y,
+                    ub,
+                    this.viewport.scale
+                );
+            } else if (selected.length > 1) {
+                const bounds = getCombinedBounds(selected);
+                if (bounds) {
+                    insideActiveSelection = isPointInSelectionBox(
+                        world.x,
+                        world.y,
+                        bounds,
+                        this.viewport.scale
+                    );
+                }
+            }
+
+            if (!insideActiveSelection) {
+                const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
+                if (hit) {
+                    this.switchToSelectionTool();
+                    this.selectedIds = new Set(this.resolveSelectionGroupIds(hit));
+                    this.notifySelectionChange();
+                    this.render();
+                } else {
+                    this.clearSelection();
+                    this.render();
+                }
+            }
+        }
+
+        this.onContextMenu?.({
+            screenX: e.clientX,
+            screenY: e.clientY,
+            worldX: world.x,
+            worldY: world.y,
+        });
     };
 
     private onWheel = (e: WheelEvent) => {
         e.preventDefault();
+        this.onContextMenu?.(null);
         this.stopFollowing();
 
         if (e.ctrlKey || e.metaKey) {
             const rect = this.canvas.getBoundingClientRect();
-            const mouseX = e.clientX - rect.left;
-            const mouseY = e.clientY - rect.top;
             const zoomFactor = e.deltaY < 0 ? 1.08 : 0.92;
-            this.zoomAtPoint(mouseX, mouseY, this.viewport.scale * zoomFactor);
+            this.zoomAtPoint(
+                e.clientX - rect.left,
+                e.clientY - rect.top,
+                this.viewport.scale * zoomFactor
+            );
         } else {
             this.viewport.offsetX -= e.deltaX;
             this.viewport.offsetY -= e.deltaY;
@@ -1454,9 +1551,9 @@ export class CanvasEngine {
         if (shiftKey) {
             if (this.selectedIds.size === 1) {
                 const onlyId = Array.from(this.selectedIds)[0]!;
-                const orig = this.actionSnapshot.get(onlyId);
-                const origAngle = orig?.angle ?? 0;
-                const snapped = Math.round((origAngle + delta) / ROTATION_SNAP_RAD) * ROTATION_SNAP_RAD;
+                const origAngle = this.actionSnapshot.get(onlyId)?.angle ?? 0;
+                const snapped =
+                    Math.round((origAngle + delta) / ROTATION_SNAP_RAD) * ROTATION_SNAP_RAD;
                 delta = snapped - origAngle;
             } else {
                 delta = Math.round(delta / ROTATION_SNAP_RAD) * ROTATION_SNAP_RAD;
@@ -1469,7 +1566,7 @@ export class CanvasEngine {
         const rotatedShapes: Shapes[] = [];
         for (const id of this.selectedIds) {
             const orig = this.actionSnapshot.get(id);
-            if (!orig) continue;
+            if (!orig || orig.locked) continue;
             const idx = this.shapes.findIndex((s) => s.id === id);
             if (idx === -1) continue;
             const rotated = rotateShapeAroundPivot(orig, this.rotatePivot, delta);
@@ -1482,12 +1579,7 @@ export class CanvasEngine {
     }
 
     private onKeyDown = (e: KeyboardEvent) => {
-        if (
-            e.target instanceof HTMLInputElement ||
-            e.target instanceof HTMLTextAreaElement
-        ) {
-            return;
-        }
+        if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
         if ((e.key === "Shift" || e.key === "Alt") && this.action === "drawing") {
             if (e.key === "Alt") e.preventDefault();
@@ -1511,6 +1603,7 @@ export class CanvasEngine {
 
         if (e.key === "Escape") {
             e.preventDefault();
+            this.onContextMenu?.(null);
             this.stopFollowing();
             if (this.action !== "none") {
                 this.cancelCurrentAction();
@@ -1534,47 +1627,29 @@ export class CanvasEngine {
                 this.redo();
                 return;
             }
+            if (lower === "g" && !e.shiftKey) {
+                e.preventDefault();
+                this.groupSelected();
+                return;
+            }
+            if (lower === "g" && e.shiftKey) {
+                e.preventDefault();
+                this.ungroupSelected();
+                return;
+            }
+            if (lower === "l" && e.shiftKey && this.selectedIds.size > 0) {
+                e.preventDefault();
+                this.toggleLockSelected();
+                return;
+            }
             if (lower === "c" && this.selectedIds.size > 0) {
                 e.preventDefault();
-                this.clipboard = this.getSelectedShapes().map((s) => structuredClone(s));
+                this.copySelected();
                 return;
             }
             if (lower === "v" && this.clipboard.length > 0) {
                 e.preventDefault();
-                const bounds = getCombinedBounds(this.clipboard);
-                let dx = 20;
-                let dy = 20;
-                if (bounds) {
-                    const centerX = (bounds.minX + bounds.maxX) / 2;
-                    const centerY = (bounds.minY + bounds.maxY) / 2;
-                    dx = this.cursorWorldX - centerX;
-                    dy = this.cursorWorldY - centerY;
-                }
-
-                const pasted = this.clipboard.map((s) => {
-                    const copy = structuredClone(s);
-                    copy.id = crypto.randomUUID();
-                    copy.version = undefined;
-                    copy.orderKey = this.getNextTopOrderKey();
-                    translateShape(copy, dx, dy);
-                    this.shapes.push(copy);
-                    return copy;
-                });
-
-                this.selectedIds = new Set(pasted.map((p) => p.id));
-                this.pushHistory({ type: "add", shapes: pasted.map((p) => structuredClone(p)) });
-                for (const p of pasted) {
-                    this.sendMessage(
-                        JSON.stringify({
-                            type: "draw",
-                            opId: crypto.randomUUID(),
-                            payload: { shape: p },
-                        })
-                    );
-                }
-                this.switchToSelectionTool();
-                this.notifySelectionChange();
-                this.render();
+                this.pasteAt();
                 return;
             }
             if (lower === "d" && this.selectedIds.size > 0) {
@@ -1584,10 +1659,7 @@ export class CanvasEngine {
             }
             if (lower === "a") {
                 e.preventDefault();
-                this.switchToSelectionTool();
-                this.selectedIds = new Set(this.shapes.map((s) => s.id));
-                this.notifySelectionChange();
-                this.render();
+                this.selectAll();
                 return;
             }
             if (e.key === "0") {
@@ -1605,7 +1677,7 @@ export class CanvasEngine {
 
             if (isIncrease || isDecrease) {
                 const selectedTexts = this.getSelectedShapes().filter(
-                    (s): s is Extract<Shapes, { type: "text" }> => s.type === "text"
+                    (s): s is Extract<Shapes, { type: "text" }> => s.type === "text" && !s.locked
                 );
                 if (selectedTexts.length > 0) {
                     e.preventDefault();
@@ -1651,20 +1723,20 @@ export class CanvasEngine {
                 e.key === "ArrowRight")
         ) {
             e.preventDefault();
+            const unlocked = this.getSelectedShapes().filter((s) => !s.locked);
+            if (unlocked.length === 0) return;
+
             const step = e.shiftKey ? 10 : 1;
             const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
             const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
 
-            const selected = this.getSelectedShapes();
-            const before = selected.map((s) => structuredClone(s));
-            for (const s of selected) {
-                translateShape(s, dx, dy);
-            }
-            this.emitCommittedUpdates(selected);
+            const before = unlocked.map((s) => structuredClone(s));
+            for (const s of unlocked) translateShape(s, dx, dy);
+            this.emitCommittedUpdates(unlocked);
             this.pushHistory({
                 type: "update",
                 before,
-                after: selected.map((s) => structuredClone(s)),
+                after: unlocked.map((s) => structuredClone(s)),
             });
             this.render();
             return;
@@ -1686,12 +1758,10 @@ export class CanvasEngine {
             this.updateCursor();
             return;
         }
-
         if ((e.key === "Shift" || e.key === "Alt") && this.action === "drawing") {
             this.refreshDrawingPreviewWithModifiers(e.shiftKey, e.altKey);
             return;
         }
-
         if (e.key === "Shift" && this.action === "rotating") {
             this.applyInteractiveRotation(this.cursorWorldX, this.cursorWorldY, false);
         }
@@ -1703,24 +1773,42 @@ export class CanvasEngine {
         const world = this.screenToWorld(e.clientX, e.clientY);
         const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
 
-        if (hit && hit.type === "text") {
-            this.editingTextId = hit.id;
-            this.clearSelection();
-            this.render();
+        if (hit) {
+            // Double-clicking a grouped shape enters the group to edit that single child
+            const outerGroup = getOutermostGroupId(hit);
+            if (outerGroup && this.editingGroupId !== outerGroup) {
+                this.editingGroupId = outerGroup;
+                this.selectedIds = new Set([hit.id]);
+                this.switchToSelectionTool();
+                this.notifySelectionChange();
+                this.render();
+                return;
+            }
 
-            const screen = this.worldToScreen(hit.startX, hit.startY);
-            this.onRequestTextEdit?.({
-                shapeId: hit.id,
-                worldX: hit.startX,
-                worldY: hit.startY,
-                screenX: screen.x,
-                screenY: screen.y,
-                initialText: hit.text,
-                fontSize: hit.fontSize ?? this.activeStyle.fontSize,
-                fontFamily: hit.fontFamily ?? this.activeStyle.fontFamily,
-                textAlign: hit.textAlign ?? this.activeStyle.textAlign,
-                color: resolveThemeColor(hit.strokeColor ?? this.activeStyle.strokeColor, this.theme),
-            });
+            if (hit.type === "text") {
+                if (hit.locked) return;
+                this.editingTextId = hit.id;
+                this.clearSelection();
+                this.render();
+
+                const screen = this.worldToScreen(hit.startX, hit.startY);
+                this.onRequestTextEdit?.({
+                    shapeId: hit.id,
+                    worldX: hit.startX,
+                    worldY: hit.startY,
+                    screenX: screen.x,
+                    screenY: screen.y,
+                    initialText: hit.text,
+                    fontSize: hit.fontSize ?? this.activeStyle.fontSize,
+                    fontFamily: hit.fontFamily ?? this.activeStyle.fontFamily,
+                    textAlign: hit.textAlign ?? this.activeStyle.textAlign,
+                    color: resolveThemeColor(
+                        hit.strokeColor ?? this.activeStyle.strokeColor,
+                        this.theme
+                    ),
+                });
+                return;
+            }
             return;
         }
 
@@ -1742,7 +1830,10 @@ export class CanvasEngine {
     };
 
     private onPointerDown = (e: PointerEvent) => {
-        // If user is typing in the inline text box, let this click blur & commit it cleanly
+        if (e.button === 2) return; // Handled by onContextMenuEvent
+
+        this.onContextMenu?.(null);
+
         if (document.activeElement instanceof HTMLTextAreaElement) {
             document.activeElement.blur();
             return;
@@ -1803,15 +1894,15 @@ export class CanvasEngine {
             this.emitPresence({ eraserPoint: { x: world.x, y: world.y } });
 
             const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
-            if (hit) {
-                this.erasingIds.add(hit.id);
-            }
+            if (hit && !hit.locked) this.erasingIds.add(hit.id);
             this.render();
             return;
         }
 
         if (this.tool === "selection") {
             const selected = this.getSelectedShapes();
+            const anyLocked = selected.some((s) => s.locked);
+            const allLocked = selected.length > 0 && selected.every((s) => s.locked);
 
             if (selected.length === 1) {
                 const only = selected[0]!;
@@ -1821,57 +1912,8 @@ export class CanvasEngine {
                 const angle = only.angle ?? 0;
                 const local = rotatePoint(world.x, world.y, cx, cy, -angle);
 
-                // 1A. Rotation handle (single shape)
-                if (isPointOnRotationHandle(local.x, local.y, ub, this.viewport.scale)) {
-                    this.action = "rotating";
-                    this.rotatePivot = { x: cx, y: cy };
-                    this.rotateStartPointerAngle = Math.atan2(world.y - cy, world.x - cx);
-                    this.currentRotationDelta = 0;
-                    this.captureActionSnapshot(selected);
-                    this.canvas.style.cursor = "grabbing";
-                    return;
-                }
-
-                // 1B. 8 resize handles (in shape's local rotated frame)
-                const handle = getResizeHandleAtPosition(
-                    local.x,
-                    local.y,
-                    ub,
-                    this.viewport.scale
-                );
-                if (handle) {
-                    this.action = "resizing";
-                    this.activeHandle = handle;
-                    this.resizeInitialBounds = { ...ub };
-                    this.resizeInitialAngle = angle;
-                    this.captureActionSnapshot(selected);
-                    return;
-                }
-
-                // 2. Clicking anywhere inside the rotated selection area drags the shape
-                if (
-                    !e.shiftKey &&
-                    isPointInSelectionBox(local.x, local.y, ub, this.viewport.scale)
-                ) {
-                    this.action = "moving";
-                    this.captureActionSnapshot(selected);
-                    return;
-                }
-            } else if (selected.length > 1) {
-                const selectionBounds = getCombinedBounds(selected);
-                if (selectionBounds) {
-                    const cx = (selectionBounds.minX + selectionBounds.maxX) / 2;
-                    const cy = (selectionBounds.minY + selectionBounds.maxY) / 2;
-
-                    // 1A. Rotation handle (multi-select group)
-                    if (
-                        isPointOnRotationHandle(
-                            world.x,
-                            world.y,
-                            selectionBounds,
-                            this.viewport.scale
-                        )
-                    ) {
+                if (!anyLocked) {
+                    if (isPointOnRotationHandle(local.x, local.y, ub, this.viewport.scale)) {
                         this.action = "rotating";
                         this.rotatePivot = { x: cx, y: cy };
                         this.rotateStartPointerAngle = Math.atan2(world.y - cy, world.x - cx);
@@ -1881,23 +1923,72 @@ export class CanvasEngine {
                         return;
                     }
 
-                    // 1B. 8 resize handles (group AABB)
                     const handle = getResizeHandleAtPosition(
-                        world.x,
-                        world.y,
-                        selectionBounds,
+                        local.x,
+                        local.y,
+                        ub,
                         this.viewport.scale
                     );
                     if (handle) {
                         this.action = "resizing";
                         this.activeHandle = handle;
-                        this.resizeInitialBounds = { ...selectionBounds };
-                        this.resizeInitialAngle = 0;
+                        this.resizeInitialBounds = { ...ub };
+                        this.resizeInitialAngle = angle;
                         this.captureActionSnapshot(selected);
                         return;
                     }
+                }
 
-                    // 2. Clicking anywhere inside the group selection area drags the group
+                if (
+                    !e.shiftKey &&
+                    isPointInSelectionBox(local.x, local.y, ub, this.viewport.scale)
+                ) {
+                    if (!allLocked) {
+                        this.action = "moving";
+                        this.captureActionSnapshot(selected);
+                    }
+                    return;
+                }
+            } else if (selected.length > 1) {
+                const selectionBounds = getCombinedBounds(selected);
+                if (selectionBounds) {
+                    const cx = (selectionBounds.minX + selectionBounds.maxX) / 2;
+                    const cy = (selectionBounds.minY + selectionBounds.maxY) / 2;
+
+                    if (!anyLocked) {
+                        if (
+                            isPointOnRotationHandle(
+                                world.x,
+                                world.y,
+                                selectionBounds,
+                                this.viewport.scale
+                            )
+                        ) {
+                            this.action = "rotating";
+                            this.rotatePivot = { x: cx, y: cy };
+                            this.rotateStartPointerAngle = Math.atan2(world.y - cy, world.x - cx);
+                            this.currentRotationDelta = 0;
+                            this.captureActionSnapshot(selected);
+                            this.canvas.style.cursor = "grabbing";
+                            return;
+                        }
+
+                        const handle = getResizeHandleAtPosition(
+                            world.x,
+                            world.y,
+                            selectionBounds,
+                            this.viewport.scale
+                        );
+                        if (handle) {
+                            this.action = "resizing";
+                            this.activeHandle = handle;
+                            this.resizeInitialBounds = { ...selectionBounds };
+                            this.resizeInitialAngle = 0;
+                            this.captureActionSnapshot(selected);
+                            return;
+                        }
+                    }
+
                     if (
                         !e.shiftKey &&
                         isPointInSelectionBox(
@@ -1907,35 +1998,45 @@ export class CanvasEngine {
                             this.viewport.scale
                         )
                     ) {
-                        this.action = "moving";
-                        this.captureActionSnapshot(selected);
+                        if (!allLocked) {
+                            this.action = "moving";
+                            this.captureActionSnapshot(selected.filter((s) => !s.locked));
+                        }
                         return;
                     }
                 }
             }
 
-            // 3. Otherwise hit-test shapes under pointer
             const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
 
             if (hit) {
+                if (this.editingGroupId && !hit.groupIds?.includes(this.editingGroupId)) {
+                    this.editingGroupId = null;
+                }
+
+                const targetIds = this.resolveSelectionGroupIds(hit);
+
                 if (e.shiftKey) {
-                    if (this.selectedIds.has(hit.id)) {
-                        this.selectedIds.delete(hit.id);
-                    } else {
-                        this.selectedIds.add(hit.id);
-                    }
+                    const allIn = targetIds.every((id) => this.selectedIds.has(id));
+                    if (allIn) targetIds.forEach((id) => this.selectedIds.delete(id));
+                    else targetIds.forEach((id) => this.selectedIds.add(id));
                     this.action = "none";
                 } else {
-                    this.selectedIds = new Set([hit.id]);
-                    this.action = "moving";
-                    this.captureActionSnapshot(this.getSelectedShapes());
+                    this.selectedIds = new Set(targetIds);
+                    const unlockedTargets = this.getSelectedShapes().filter((s) => !s.locked);
+                    if (unlockedTargets.length > 0) {
+                        this.action = "moving";
+                        this.captureActionSnapshot(unlockedTargets);
+                    } else {
+                        this.action = "none";
+                    }
                 }
                 this.notifySelectionChange();
                 this.render();
                 return;
             }
 
-            // 4. Clicked empty space -> start marquee drag box
+            this.editingGroupId = null;
             if (!e.shiftKey) {
                 this.clearSelection();
                 this.marqueeBaseSelection.clear();
@@ -1943,12 +2044,7 @@ export class CanvasEngine {
                 this.marqueeBaseSelection = new Set(this.selectedIds);
             }
             this.action = "marquee";
-            this.marqueeBox = {
-                minX: world.x,
-                maxX: world.x,
-                minY: world.y,
-                maxY: world.y,
-            };
+            this.marqueeBox = { minX: world.x, maxX: world.x, minY: world.y, maxY: world.y };
             this.emitPresence({
                 marqueeBox: this.marqueeBox,
                 selectedIds: Array.from(this.selectedIds),
@@ -1959,7 +2055,6 @@ export class CanvasEngine {
 
         this.clearSelection();
         this.action = "drawing";
-
         if (this.tool === "freedraw") {
             this.currentFreedrawPoints = [{ x: world.x, y: world.y }];
         }
@@ -1970,13 +2065,11 @@ export class CanvasEngine {
         this.cursorWorldX = world.x;
         this.cursorWorldY = world.y;
 
-        // Panning updates viewport FIRST so cursor-move carries the fresh viewport
         if (this.clicked && this.action === "panning") {
             const dx = e.clientX - this.lastClientX;
             const dy = e.clientY - this.lastClientY;
             this.lastClientX = e.clientX;
             this.lastClientY = e.clientY;
-
             this.viewport.offsetX += dx;
             this.viewport.offsetY += dy;
 
@@ -1995,12 +2088,10 @@ export class CanvasEngine {
                     })
                 );
             }
-
             this.render();
             return;
         }
 
-        // Eraser sends eraserPoint + skips competing cursor-move in the same tick
         if (this.clicked && !this.isReadOnly && this.action === "erasing") {
             this.eraserTrail.push({ x: world.x, y: world.y, time: performance.now() });
             this.startEraserTrailLoop();
@@ -2015,7 +2106,7 @@ export class CanvasEngine {
             }
 
             const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
-            if (hit && !this.erasingIds.has(hit.id)) {
+            if (hit && !hit.locked && !this.erasingIds.has(hit.id)) {
                 this.erasingIds.add(hit.id);
             }
             this.render();
@@ -2028,11 +2119,7 @@ export class CanvasEngine {
             this.sendMessage(
                 JSON.stringify({
                     type: "cursor-move",
-                    payload: {
-                        x: world.x,
-                        y: world.y,
-                        viewport: this.getViewportSync(),
-                    },
+                    payload: { x: world.x, y: world.y, viewport: this.getViewportSync() },
                 })
             );
         }
@@ -2052,16 +2139,30 @@ export class CanvasEngine {
                 maxY: Math.max(this.startY, world.y),
             };
             const matched = new Set<string>(this.marqueeBaseSelection);
+            const checkedGroups = new Set<string>();
+
             for (const s of this.shapes) {
-                if (isShapeContainedInBox(s, this.marqueeBox)) {
+                const gid = getOutermostGroupId(s);
+                if (gid && gid !== this.editingGroupId) {
+                    if (checkedGroups.has(gid)) continue;
+                    checkedGroups.add(gid);
+                    const members = this.shapes.filter((m) => m.groupIds?.includes(gid));
+                    const gBounds = getCombinedBounds(members);
+                    if (
+                        gBounds &&
+                        gBounds.minX >= this.marqueeBox.minX &&
+                        gBounds.maxX <= this.marqueeBox.maxX &&
+                        gBounds.minY >= this.marqueeBox.minY &&
+                        gBounds.maxY <= this.marqueeBox.maxY
+                    ) {
+                        members.forEach((m) => matched.add(m.id));
+                    }
+                } else if (isShapeContainedInBox(s, this.marqueeBox)) {
                     matched.add(s.id);
                 }
             }
             this.selectedIds = matched;
-            this.emitPresence({
-                marqueeBox: this.marqueeBox,
-                selectedIds: Array.from(matched),
-            });
+            this.emitPresence({ marqueeBox: this.marqueeBox, selectedIds: Array.from(matched) });
             this.render();
             return;
         }
@@ -2075,12 +2176,10 @@ export class CanvasEngine {
             this.lastWorldX = world.x;
             this.lastWorldY = world.y;
 
-            const selected = this.getSelectedShapes();
-            for (const s of selected) {
-                translateShape(s, dx, dy);
-            }
+            const movable = this.getSelectedShapes().filter((s) => !s.locked);
+            for (const s of movable) translateShape(s, dx, dy);
             this.render();
-            this.emitThrottledMoves(selected);
+            this.emitThrottledMoves(movable);
             return;
         }
 
@@ -2096,7 +2195,7 @@ export class CanvasEngine {
             this.resizeInitialBounds
         ) {
             this.hasMoved = true;
-            const selected = this.getSelectedShapes();
+            const selected = this.getSelectedShapes().filter((s) => !s.locked);
             const isSingle = selected.length === 1;
 
             for (const target of selected) {
@@ -2127,10 +2226,8 @@ export class CanvasEngine {
                     this.currentFreedrawPoints.push({ x: world.x, y: world.y });
                 }
             }
-
             const preview = this.buildShape("preview", world.x, world.y, e.shiftKey, e.altKey);
             if (!preview) return;
-
             this.localPreview = preview;
             this.render();
             this.emitThrottledPreview(preview);
@@ -2151,10 +2248,7 @@ export class CanvasEngine {
             this.action = "none";
             this.marqueeBox = null;
             this.marqueeBaseSelection.clear();
-            this.emitPresence({
-                marqueeBox: null,
-                selectedIds: Array.from(this.selectedIds),
-            });
+            this.emitPresence({ marqueeBox: null, selectedIds: Array.from(this.selectedIds) });
             this.notifySelectionChange();
             this.render();
             return;
@@ -2164,13 +2258,13 @@ export class CanvasEngine {
             this.action = "none";
             if (this.erasingIds.size > 0) {
                 const removed = this.shapes
-                    .filter((s) => this.erasingIds.has(s.id))
+                    .filter((s) => this.erasingIds.has(s.id) && !s.locked)
                     .map((s) => structuredClone(s));
                 const idsToDelete = removed.map((s) => s.id);
 
-                this.shapes = this.shapes.filter((s) => !this.erasingIds.has(s.id));
+                this.shapes = this.shapes.filter((s) => !this.erasingIds.has(s.id) || s.locked);
                 this.erasingIds.clear();
-                this.pushHistory({ type: "delete", shapes: removed });
+                if (removed.length > 0) this.pushHistory({ type: "delete", shapes: removed });
                 this.render();
 
                 for (const shapeId of idsToDelete) {
@@ -2192,11 +2286,15 @@ export class CanvasEngine {
             this.action === "rotating"
         ) {
             if (this.hasMoved) {
-                const selected = this.getSelectedShapes();
+                const updated = this.getSelectedShapes().filter((s) =>
+                    this.actionSnapshot.has(s.id)
+                );
                 const before = Array.from(this.actionSnapshot.values());
-                const after = selected.map((s) => structuredClone(s));
-                this.pushHistory({ type: "update", before, after });
-                this.emitCommittedUpdates(selected);
+                const after = updated.map((s) => structuredClone(s));
+                if (updated.length > 0) {
+                    this.pushHistory({ type: "update", before, after });
+                    this.emitCommittedUpdates(updated);
+                }
             }
             this.actionSnapshot.clear();
             this.resizeInitialBounds = null;
@@ -2219,7 +2317,6 @@ export class CanvasEngine {
         this.localPreview = null;
 
         const world = this.screenToWorld(e.clientX, e.clientY);
-
         if (
             this.tool !== "freedraw" &&
             Math.abs(world.x - this.startX) < 2 &&
@@ -2239,22 +2336,16 @@ export class CanvasEngine {
         this.sendMessage(JSON.stringify({ type: "clear-preview" }));
         this.render();
         this.sendMessage(
-            JSON.stringify({
-                type: "draw",
-                opId: crypto.randomUUID(),
-                payload: { shape },
-            })
+            JSON.stringify({ type: "draw", opId: crypto.randomUUID(), payload: { shape } })
         );
     };
-
-    // --- MODIFIER MATH ---
 
     private computeDrawEndpoints(
         rawEndX: number,
         rawEndY: number,
         shiftKey: boolean,
         altKey: boolean
-    ): { x1: number; y1: number; x2: number; y2: number } {
+    ) {
         let dx = rawEndX - this.startX;
         let dy = rawEndY - this.startY;
 
@@ -2280,7 +2371,6 @@ export class CanvasEngine {
                 y2: this.startY + dy,
             };
         }
-
         return {
             x1: this.startX,
             y1: this.startY,
@@ -2291,20 +2381,16 @@ export class CanvasEngine {
 
     private captureActionSnapshot(shapes: Shapes[]) {
         this.actionSnapshot.clear();
-        for (const s of shapes) {
-            this.actionSnapshot.set(s.id, structuredClone(s));
-        }
+        for (const s of shapes) this.actionSnapshot.set(s.id, structuredClone(s));
     }
 
     private startEraserTrailLoop() {
         if (this.eraserRafId !== null) return;
-
         const tick = () => {
             const now = performance.now();
             this.eraserTrail = this.eraserTrail.filter(
                 (pt) => now - pt.time < ERASER_TRAIL_LIFETIME_MS
             );
-
             let hasRemoteTrail = false;
             for (const p of this.remotePresences.values()) {
                 if (p.eraserTrail.length > 0) {
@@ -2314,16 +2400,13 @@ export class CanvasEngine {
                     if (p.eraserTrail.length > 0) hasRemoteTrail = true;
                 }
             }
-
             this.render();
-
             if (this.eraserTrail.length > 0 || hasRemoteTrail || this.action === "erasing") {
                 this.eraserRafId = requestAnimationFrame(tick);
             } else {
                 this.eraserRafId = null;
             }
         };
-
         this.eraserRafId = requestAnimationFrame(tick);
     }
 
@@ -2380,7 +2463,6 @@ export class CanvasEngine {
         }
 
         const { x1, y1, x2, y2 } = this.computeDrawEndpoints(rawEndX, rawEndY, shiftKey, altKey);
-
         switch (this.tool) {
             case "rect":
                 return {
@@ -2407,17 +2489,11 @@ export class CanvasEngine {
     }
 
     private updateCursor() {
-        if (this.tool === "hand" || this.isSpacePressed) {
-            this.canvas.style.cursor = "grab";
-        } else if (this.isReadOnly || this.tool === "selection") {
-            this.canvas.style.cursor = "default";
-        } else if (this.tool === "text") {
-            this.canvas.style.cursor = "text";
-        } else if (this.tool === "eraser") {
-            this.canvas.style.cursor = "cell";
-        } else {
-            this.canvas.style.cursor = "crosshair";
-        }
+        if (this.tool === "hand" || this.isSpacePressed) this.canvas.style.cursor = "grab";
+        else if (this.isReadOnly || this.tool === "selection") this.canvas.style.cursor = "default";
+        else if (this.tool === "text") this.canvas.style.cursor = "text";
+        else if (this.tool === "eraser") this.canvas.style.cursor = "cell";
+        else this.canvas.style.cursor = "crosshair";
     }
 
     private updateHoverCursor(worldX: number, worldY: number) {
@@ -2443,6 +2519,8 @@ export class CanvasEngine {
         }
 
         const selected = this.getSelectedShapes();
+        const anyLocked = selected.some((s) => s.locked);
+        const allLocked = selected.length > 0 && selected.every((s) => s.locked);
 
         if (selected.length === 1) {
             const only = selected[0]!;
@@ -2452,42 +2530,51 @@ export class CanvasEngine {
             const angle = only.angle ?? 0;
             const local = rotatePoint(worldX, worldY, cx, cy, -angle);
 
-            if (isPointOnRotationHandle(local.x, local.y, ub, this.viewport.scale)) {
-                this.canvas.style.cursor = "grab";
-                return;
-            }
-            const handle = getResizeHandleAtPosition(local.x, local.y, ub, this.viewport.scale);
-            if (handle) {
-                this.canvas.style.cursor = getCursorForHandle(handle, angle);
-                return;
+            if (!anyLocked) {
+                if (isPointOnRotationHandle(local.x, local.y, ub, this.viewport.scale)) {
+                    this.canvas.style.cursor = "grab";
+                    return;
+                }
+                const handle = getResizeHandleAtPosition(
+                    local.x,
+                    local.y,
+                    ub,
+                    this.viewport.scale
+                );
+                if (handle) {
+                    this.canvas.style.cursor = getCursorForHandle(handle, angle);
+                    return;
+                }
             }
             if (isPointInSelectionBox(local.x, local.y, ub, this.viewport.scale)) {
-                this.canvas.style.cursor = "move";
+                this.canvas.style.cursor = allLocked ? "default" : "move";
                 return;
             }
         } else if (selected.length > 1) {
             const selectionBounds = getCombinedBounds(selected);
             if (selectionBounds) {
-                if (
-                    isPointOnRotationHandle(
+                if (!anyLocked) {
+                    if (
+                        isPointOnRotationHandle(
+                            worldX,
+                            worldY,
+                            selectionBounds,
+                            this.viewport.scale
+                        )
+                    ) {
+                        this.canvas.style.cursor = "grab";
+                        return;
+                    }
+                    const handle = getResizeHandleAtPosition(
                         worldX,
                         worldY,
                         selectionBounds,
                         this.viewport.scale
-                    )
-                ) {
-                    this.canvas.style.cursor = "grab";
-                    return;
-                }
-                const handle = getResizeHandleAtPosition(
-                    worldX,
-                    worldY,
-                    selectionBounds,
-                    this.viewport.scale
-                );
-                if (handle) {
-                    this.canvas.style.cursor = getCursorForHandle(handle, 0);
-                    return;
+                    );
+                    if (handle) {
+                        this.canvas.style.cursor = getCursorForHandle(handle, 0);
+                        return;
+                    }
                 }
                 if (
                     isPointInSelectionBox(
@@ -2497,902 +2584,13 @@ export class CanvasEngine {
                         this.viewport.scale
                     )
                 ) {
-                    this.canvas.style.cursor = "move";
+                    this.canvas.style.cursor = allLocked ? "default" : "move";
                     return;
                 }
             }
         }
 
         const hit = getShapeAtPosition(worldX, worldY, this.shapes, this.viewport.scale);
-        this.canvas.style.cursor = hit ? "move" : "default";
+        this.canvas.style.cursor = hit && !hit.locked ? "move" : "default";
     }
-
-    // --- RENDERING ---
-
-    public render() {
-        const ctx = this.ctx;
-        const { offsetX, offsetY, scale } = this.viewport;
-        const dpr = this.dpr;
-
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-        ctx.fillStyle = this.theme === "dark" ? "#121212" : "#f8fafc";
-        ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
-
-        ctx.setTransform(scale * dpr, 0, 0, scale * dpr, offsetX * dpr, offsetY * dpr);
-
-        // Excalidraw-style infinite line grid
-        if (this.showGrid) {
-            const minorStep = 20;
-            const majorStep = 100;
-            const worldLeft = -offsetX / scale;
-            const worldTop = -offsetY / scale;
-            const worldRight = worldLeft + window.innerWidth / scale;
-            const worldBottom = worldTop + window.innerHeight / scale;
-
-            ctx.save();
-            ctx.lineWidth = 1 / scale;
-
-            if (scale >= 0.35) {
-                const startX = Math.floor(worldLeft / minorStep) * minorStep;
-                const startY = Math.floor(worldTop / minorStep) * minorStep;
-
-                ctx.beginPath();
-                for (let gx = startX; gx <= worldRight; gx += minorStep) {
-                    if (Math.round(gx) % majorStep === 0) continue;
-                    ctx.moveTo(gx, worldTop);
-                    ctx.lineTo(gx, worldBottom);
-                }
-                for (let gy = startY; gy <= worldBottom; gy += minorStep) {
-                    if (Math.round(gy) % majorStep === 0) continue;
-                    ctx.moveTo(worldLeft, gy);
-                    ctx.lineTo(worldRight, gy);
-                }
-                ctx.strokeStyle =
-                    this.theme === "dark"
-                        ? "rgba(255, 255, 255, 0.08)"
-                        : "rgba(15, 23, 42, 0.09)";
-                ctx.stroke();
-            }
-
-            const majorStartX = Math.floor(worldLeft / majorStep) * majorStep;
-            const majorStartY = Math.floor(worldTop / majorStep) * majorStep;
-
-            ctx.beginPath();
-            for (let gx = majorStartX; gx <= worldRight; gx += majorStep) {
-                ctx.moveTo(gx, worldTop);
-                ctx.lineTo(gx, worldBottom);
-            }
-            for (let gy = majorStartY; gy <= worldBottom; gy += majorStep) {
-                ctx.moveTo(worldLeft, gy);
-                ctx.lineTo(worldRight, gy);
-            }
-            ctx.strokeStyle =
-                this.theme === "dark"
-                    ? "rgba(255, 255, 255, 0.18)"
-                    : "rgba(15, 23, 42, 0.2)";
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        // Committed shapes
-        for (const shape of this.shapes) {
-            if (shape.id === this.editingTextId) continue;
-            const isMarkedForErase = this.erasingIds.has(shape.id);
-            drawShape(ctx, shape, isMarkedForErase, this.theme);
-        }
-
-        // Styled live previews (local + every collaborator)
-        if (this.localPreview) {
-            drawShape(ctx, this.localPreview, false, this.theme);
-        }
-        for (const presence of this.remotePresences.values()) {
-            if (presence.previewShape) {
-                drawShape(ctx, presence.previewShape, false, this.theme);
-            }
-        }
-
-        // Remote collaborator selections (rotated dashed border + horizontal name chip) & marquee boxes
-        const padding = SELECTION_PADDING / scale;
-        for (const presence of this.remotePresences.values()) {
-            if (presence.selectedIds.length > 0) {
-                const remoteSelected = this.shapes.filter((s) =>
-                    presence.selectedIds.includes(s.id)
-                );
-                if (remoteSelected.length > 0) {
-                    const combined = getCombinedBounds(remoteSelected);
-                    ctx.save();
-                    ctx.strokeStyle = presence.color;
-                    ctx.lineWidth = 1.6 / scale;
-                    ctx.setLineDash([6 / scale, 5 / scale]);
-
-                    for (const s of remoteSelected) {
-                        const ub = getUnrotatedShapeBounds(s);
-                        const angle = s.angle ?? 0;
-                        ctx.save();
-                        if (angle !== 0) {
-                            const cx = (ub.minX + ub.maxX) / 2;
-                            const cy = (ub.minY + ub.maxY) / 2;
-                            ctx.translate(cx, cy);
-                            ctx.rotate(angle);
-                            ctx.translate(-cx, -cy);
-                        }
-                        ctx.strokeRect(
-                            ub.minX - padding,
-                            ub.minY - padding,
-                            ub.maxX - ub.minX + padding * 2,
-                            ub.maxY - ub.minY + padding * 2
-                        );
-                        ctx.restore();
-                    }
-
-                    // Collaborator name chip on top-left of world AABB
-                    if (combined) {
-                        ctx.setLineDash([]);
-                        ctx.translate(combined.minX - padding, combined.minY - padding);
-                        ctx.scale(1 / scale, 1 / scale);
-                        ctx.font = `600 10px ${getFontFamilyCSS("sans")}`;
-                        const chipW = ctx.measureText(presence.username).width + 10;
-                        ctx.fillStyle = presence.color;
-                        ctx.beginPath();
-                        ctx.roundRect(0, -18, chipW, 16, 4);
-                        ctx.fill();
-                        ctx.fillStyle = "#ffffff";
-                        ctx.textBaseline = "middle";
-                        ctx.fillText(presence.username, 5, -10);
-                    }
-                    ctx.restore();
-                }
-            }
-
-            if (presence.marqueeBox) {
-                const { minX, maxX, minY, maxY } = presence.marqueeBox;
-                ctx.save();
-                ctx.fillStyle = presence.color;
-                ctx.globalAlpha = 0.12;
-                ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
-                ctx.globalAlpha = 0.85;
-                ctx.strokeStyle = presence.color;
-                ctx.setLineDash([5 / scale, 4 / scale]);
-                ctx.lineWidth = 1.2 / scale;
-                ctx.strokeRect(minX, minY, maxX - minX, maxY - minY);
-                ctx.restore();
-            }
-        }
-
-        // Local selection box + 8 resize handles + rotation handle
-        const selected = this.getSelectedShapes().filter((s) => s.id !== this.editingTextId);
-        if (selected.length > 0) {
-            const handleSize = HANDLE_SIZE / scale;
-            const rotateOffset = ROTATE_HANDLE_OFFSET / scale;
-            const rotateRadius = ROTATE_HANDLE_RADIUS / scale;
-
-            const isSingle = selected.length === 1;
-            const boxBounds = isSingle
-                ? getUnrotatedShapeBounds(selected[0]!)
-                : getCombinedBounds(selected);
-            const boxAngle = isSingle ? (selected[0]!.angle ?? 0) : 0;
-
-            if (boxBounds) {
-                const left = boxBounds.minX - padding;
-                const top = boxBounds.minY - padding;
-                const boxW = boxBounds.maxX - boxBounds.minX + padding * 2;
-                const boxH = boxBounds.maxY - boxBounds.minY + padding * 2;
-                const midX = left + boxW / 2;
-                const midY = top + boxH / 2;
-                const rotateY = top - rotateOffset;
-
-                ctx.save();
-
-                // Individual rotated dashed outlines when multiple shapes are selected
-                if (!isSingle) {
-                    ctx.setLineDash([4 / scale, 4 / scale]);
-                    ctx.strokeStyle = "rgba(59, 130, 246, 0.5)";
-                    ctx.lineWidth = 1 / scale;
-                    for (const s of selected) {
-                        const ub = getUnrotatedShapeBounds(s);
-                        const sAngle = s.angle ?? 0;
-                        ctx.save();
-                        if (sAngle !== 0) {
-                            const scx = (ub.minX + ub.maxX) / 2;
-                            const scy = (ub.minY + ub.maxY) / 2;
-                            ctx.translate(scx, scy);
-                            ctx.rotate(sAngle);
-                            ctx.translate(-scx, -scy);
-                        }
-                        ctx.strokeRect(
-                            ub.minX - padding / 2,
-                            ub.minY - padding / 2,
-                            ub.maxX - ub.minX + padding,
-                            ub.maxY - ub.minY + padding
-                        );
-                        ctx.restore();
-                    }
-                }
-
-                // Rotate the single-shape selection frame with the shape
-                if (boxAngle !== 0) {
-                    const cx = (boxBounds.minX + boxBounds.maxX) / 2;
-                    const cy = (boxBounds.minY + boxBounds.maxY) / 2;
-                    ctx.translate(cx, cy);
-                    ctx.rotate(boxAngle);
-                    ctx.translate(-cx, -cy);
-                }
-
-                // Outer solid selection frame
-                ctx.setLineDash([]);
-                ctx.strokeStyle = "#3b82f6";
-                ctx.lineWidth = 1.5 / scale;
-                ctx.strokeRect(left, top, boxW, boxH);
-
-                // Rotation stem + circular handle above top-center
-                ctx.beginPath();
-                ctx.moveTo(midX, top);
-                ctx.lineTo(midX, rotateY + rotateRadius);
-                ctx.stroke();
-
-                ctx.beginPath();
-                ctx.arc(midX, rotateY, rotateRadius, 0, Math.PI * 2);
-                ctx.fillStyle = this.action === "rotating" ? "#3b82f6" : "#ffffff";
-                ctx.fill();
-                ctx.stroke();
-
-                // 4 corner handles + 4 edge midpoint handles
-                const handles = [
-                    [left, top],
-                    [left + boxW, top],
-                    [left, top + boxH],
-                    [left + boxW, top + boxH],
-                    [midX, top],
-                    [midX, top + boxH],
-                    [left, midY],
-                    [left + boxW, midY],
-                ];
-
-                ctx.fillStyle = "#ffffff";
-                for (const [hx, hy] of handles) {
-                    ctx.fillRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
-                    ctx.strokeRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
-                }
-
-                ctx.restore();
-
-                // Live horizontal degree badge while actively rotating
-                if (this.action === "rotating") {
-                    const displayRad = isSingle
-                        ? (selected[0]!.angle ?? 0)
-                        : normalizeAngle(this.currentRotationDelta);
-                    const deg = Math.round((displayRad * 180) / Math.PI) % 360;
-                    const label = `${deg}°`;
-
-                    const cx = (boxBounds.minX + boxBounds.maxX) / 2;
-                    const cy = (boxBounds.minY + boxBounds.maxY) / 2;
-                    const handleWorld = rotatePoint(midX, rotateY, cx, cy, boxAngle);
-
-                    ctx.save();
-                    ctx.translate(handleWorld.x, handleWorld.y);
-                    ctx.scale(1 / scale, 1 / scale);
-                    ctx.font = `600 11px ${getFontFamilyCSS("mono")}`;
-                    const pillW = ctx.measureText(label).width + 14;
-                    const pillH = 22;
-                    ctx.fillStyle = "#171717";
-                    ctx.strokeStyle = "#3b82f6";
-                    ctx.lineWidth = 1.2;
-                    ctx.beginPath();
-                    ctx.roundRect(-pillW / 2, -32, pillW, pillH, 6);
-                    ctx.fill();
-                    ctx.stroke();
-
-                    ctx.fillStyle = "#f5f5f5";
-                    ctx.textAlign = "center";
-                    ctx.textBaseline = "middle";
-                    ctx.fillText(label, 0, -21);
-                    ctx.restore();
-                }
-            }
-        }
-
-        // Local marquee drag box
-        if (this.marqueeBox) {
-            ctx.save();
-            const { minX, maxX, minY, maxY } = this.marqueeBox;
-            ctx.fillStyle = "rgba(59, 130, 246, 0.12)";
-            ctx.strokeStyle = "rgba(59, 130, 246, 0.85)";
-            ctx.lineWidth = 1 / scale;
-            ctx.fillRect(minX, minY, maxX - minX, maxY - minY);
-            ctx.strokeRect(minX, minY, maxX - minX, maxY - minY);
-            ctx.restore();
-        }
-
-        // Local + Remote fading eraser trails
-        const now = performance.now();
-        this.drawEraserTrail(ctx, this.eraserTrail, now, scale);
-        for (const presence of this.remotePresences.values()) {
-            if (presence.eraserTrail.length > 1) {
-                this.drawEraserTrail(ctx, presence.eraserTrail, now, scale);
-            }
-        }
-
-        // Bigger, polished Excalidraw-style collaborator cursors
-        for (const cursor of this.remotePresences.values()) {
-            if (cursor.x === null || cursor.y === null) continue;
-            ctx.save();
-            ctx.translate(cursor.x, cursor.y);
-            ctx.scale(1 / scale, 1 / scale);
-
-            ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
-            ctx.shadowBlur = 6;
-            ctx.shadowOffsetY = 2;
-
-            ctx.beginPath();
-            ctx.moveTo(0, 0);
-            ctx.lineTo(0, 22);
-            ctx.lineTo(6.2, 16.8);
-            ctx.lineTo(15, 16.8);
-            ctx.closePath();
-            ctx.fillStyle = cursor.color;
-            ctx.fill();
-            ctx.strokeStyle = this.theme === "dark" ? "#121212" : "#ffffff";
-            ctx.lineWidth = 1.6;
-            ctx.stroke();
-
-            ctx.font = `600 12px ${getFontFamilyCSS("sans")}`;
-            const textW = ctx.measureText(cursor.username).width;
-            const labelW = textW + 16;
-            const labelH = 24;
-            ctx.fillStyle = cursor.color;
-            ctx.beginPath();
-            ctx.roundRect(14, 18, labelW, labelH, 12);
-            ctx.fill();
-
-            ctx.shadowColor = "transparent";
-            ctx.fillStyle = "#ffffff";
-            ctx.textBaseline = "middle";
-            ctx.fillText(cursor.username, 22, 30);
-            ctx.restore();
-        }
-
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-    }
-
-    private drawEraserTrail(
-        ctx: CanvasRenderingContext2D,
-        trail: EraserTrailPoint[],
-        now: number,
-        scale: number
-    ) {
-        if (trail.length < 2) return;
-        ctx.save();
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-
-        for (let i = 1; i < trail.length; i++) {
-            const p0 = trail[i - 1]!;
-            const p1 = trail[i]!;
-            const age = now - p1.time;
-            const life = Math.max(0, 1 - age / ERASER_TRAIL_LIFETIME_MS);
-            if (life <= 0) continue;
-
-            const progress = i / trail.length;
-            ctx.beginPath();
-            ctx.moveTo(p0.x, p0.y);
-            ctx.lineTo(p1.x, p1.y);
-            ctx.strokeStyle =
-                this.theme === "dark"
-                    ? `rgba(210, 210, 220, ${(life * 0.45).toFixed(3)})`
-                    : `rgba(100, 116, 139, ${(life * 0.45).toFixed(3)})`;
-            ctx.lineWidth = (2 + progress * 10) / scale;
-            ctx.stroke();
-        }
-        ctx.restore();
-    }
-}
-
-// --- EXPORTED RENDERING & GEOMETRY HELPERS ---
-
-export function drawShape(
-    ctx: CanvasRenderingContext2D,
-    shape: Shapes,
-    isMarkedForErase: boolean,
-    theme: CanvasTheme = "dark"
-) {
-    ctx.save();
-
-    const angle = shape.angle ?? 0;
-    if (angle !== 0) {
-        const ub = getUnrotatedShapeBounds(shape);
-        const cx = (ub.minX + ub.maxX) / 2;
-        const cy = (ub.minY + ub.maxY) / 2;
-        ctx.translate(cx, cy);
-        ctx.rotate(angle);
-        ctx.translate(-cx, -cy);
-    }
-
-    const baseAlpha = isMarkedForErase ? 0.25 : (shape.opacity ?? 1);
-    const fillAlpha = shape.fillStyle === "translucent" ? baseAlpha * 0.3 : baseAlpha;
-
-    const strokeColor = resolveThemeColor(shape.strokeColor, theme);
-
-    ctx.globalAlpha = baseAlpha;
-    ctx.strokeStyle = strokeColor;
-    ctx.lineWidth = shape.strokeWidth ?? 1.5;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-
-    if (shape.strokeStyle === "dashed") {
-        ctx.setLineDash([8, 6]);
-    } else if (shape.strokeStyle === "dotted") {
-        ctx.setLineDash([2, 4]);
-    } else {
-        ctx.setLineDash([]);
-    }
-
-    const hasFill = Boolean(shape.backgroundColor && shape.backgroundColor !== "transparent");
-    if (hasFill) {
-        ctx.fillStyle = resolveThemeColor(shape.backgroundColor, theme);
-    }
-
-    drawShapeGeometry(ctx, shape, hasFill, baseAlpha, fillAlpha, strokeColor);
-    ctx.restore();
-}
-
-function drawShapeGeometry(
-    ctx: CanvasRenderingContext2D,
-    shape: Shapes,
-    hasFill: boolean,
-    baseAlpha: number,
-    fillAlpha: number,
-    resolvedStroke: string
-) {
-    switch (shape.type) {
-        case "rect": {
-            const r = shape.roundness ?? 0;
-            if (r > 0 && typeof ctx.roundRect === "function") {
-                const x = Math.min(shape.startX, shape.startX + shape.width);
-                const y = Math.min(shape.startY, shape.startY + shape.height);
-                const w = Math.abs(shape.width);
-                const h = Math.abs(shape.height);
-                const clampedR = Math.min(r, w / 2, h / 2);
-
-                ctx.beginPath();
-                ctx.roundRect(x, y, w, h, clampedR);
-                if (hasFill) {
-                    ctx.globalAlpha = fillAlpha;
-                    ctx.fill();
-                    ctx.globalAlpha = baseAlpha;
-                }
-                ctx.stroke();
-            } else {
-                if (hasFill) {
-                    ctx.globalAlpha = fillAlpha;
-                    ctx.fillRect(shape.startX, shape.startY, shape.width, shape.height);
-                    ctx.globalAlpha = baseAlpha;
-                }
-                ctx.strokeRect(shape.startX, shape.startY, shape.width, shape.height);
-            }
-            break;
-        }
-        case "circle": {
-            const centreX = (shape.startX + shape.endX) / 2;
-            const centreY = (shape.startY + shape.endY) / 2;
-            const radiusX = Math.abs(shape.endX - shape.startX) / 2;
-            const radiusY = Math.abs(shape.endY - shape.startY) / 2;
-
-            ctx.beginPath();
-            ctx.ellipse(centreX, centreY, radiusX, radiusY, 0, 0, Math.PI * 2);
-            if (hasFill) {
-                ctx.globalAlpha = fillAlpha;
-                ctx.fill();
-                ctx.globalAlpha = baseAlpha;
-            }
-            ctx.stroke();
-            break;
-        }
-        case "diamond": {
-            const midX = (shape.startX + shape.endX) / 2;
-            const midY = (shape.startY + shape.endY) / 2;
-
-            ctx.beginPath();
-            ctx.moveTo(midX, shape.startY);
-            ctx.lineTo(shape.endX, midY);
-            ctx.lineTo(midX, shape.endY);
-            ctx.lineTo(shape.startX, midY);
-            ctx.closePath();
-            if (hasFill) {
-                ctx.globalAlpha = fillAlpha;
-                ctx.fill();
-                ctx.globalAlpha = baseAlpha;
-            }
-            ctx.stroke();
-            break;
-        }
-        case "line": {
-            ctx.beginPath();
-            ctx.moveTo(shape.startX, shape.startY);
-            ctx.lineTo(shape.endX, shape.endY);
-            ctx.stroke();
-            break;
-        }
-        case "arrow": {
-            const headLength = 14 + (shape.strokeWidth ?? 1.5) * 2;
-            const angle = Math.atan2(shape.endY - shape.startY, shape.endX - shape.startX);
-
-            ctx.beginPath();
-            ctx.moveTo(shape.startX, shape.startY);
-            ctx.lineTo(shape.endX, shape.endY);
-            ctx.moveTo(shape.endX, shape.endY);
-            ctx.lineTo(
-                shape.endX - headLength * Math.cos(angle - Math.PI / 6),
-                shape.endY - headLength * Math.sin(angle - Math.PI / 6)
-            );
-            ctx.moveTo(shape.endX, shape.endY);
-            ctx.lineTo(
-                shape.endX - headLength * Math.cos(angle + Math.PI / 6),
-                shape.endY - headLength * Math.sin(angle + Math.PI / 6)
-            );
-            ctx.stroke();
-            break;
-        }
-        case "triangle": {
-            drawTrianglePath(
-                ctx,
-                shape.startX,
-                shape.startY,
-                shape.endX,
-                shape.endY,
-                hasFill,
-                baseAlpha,
-                fillAlpha
-            );
-            break;
-        }
-        case "freedraw": {
-            const pts = shape.points;
-            if (pts.length === 0) break;
-
-            ctx.beginPath();
-            ctx.moveTo(pts[0]!.x, pts[0]!.y);
-
-            if (pts.length === 1) {
-                ctx.lineTo(pts[0]!.x + 0.1, pts[0]!.y + 0.1);
-            } else {
-                for (let i = 1; i < pts.length - 1; i++) {
-                    const midX = (pts[i]!.x + pts[i + 1]!.x) / 2;
-                    const midY = (pts[i]!.y + pts[i + 1]!.y) / 2;
-                    ctx.quadraticCurveTo(pts[i]!.x, pts[i]!.y, midX, midY);
-                }
-                const last = pts[pts.length - 1]!;
-                ctx.lineTo(last.x, last.y);
-            }
-            ctx.stroke();
-            break;
-        }
-        case "text": {
-            const fontSize = shape.fontSize ?? DEFAULT_FONT_SIZE;
-            const lineHeight = fontSize * 1.25;
-            const align = shape.textAlign ?? "left";
-
-            ctx.font = `${fontSize}px ${getFontFamilyCSS(shape.fontFamily)}`;
-            ctx.textBaseline = "top";
-            ctx.textAlign = align;
-            ctx.fillStyle = resolvedStroke;
-
-            const drawX =
-                align === "center"
-                    ? shape.startX + shape.width / 2
-                    : align === "right"
-                      ? shape.startX + shape.width
-                      : shape.startX;
-
-            const lines = shape.text.split("\n");
-            lines.forEach((line, idx) => {
-                ctx.fillText(line, drawX, shape.startY + idx * lineHeight);
-            });
-            break;
-        }
-    }
-}
-
-function translateShape(shape: Shapes, dx: number, dy: number) {
-    if (shape.type === "freedraw") {
-        for (const p of shape.points) {
-            p.x += dx;
-            p.y += dy;
-        }
-        return;
-    }
-
-    shape.startX += dx;
-    shape.startY += dy;
-
-    if (
-        shape.type === "circle" ||
-        shape.type === "diamond" ||
-        shape.type === "line" ||
-        shape.type === "arrow" ||
-        shape.type === "triangle"
-    ) {
-        shape.endX += dx;
-        shape.endY += dy;
-    }
-}
-
-function rotateShapeAroundPivot(orig: Shapes, pivot: Point, deltaAngle: number): Shapes {
-    const copy = structuredClone(orig);
-    const origAngle = orig.angle ?? 0;
-    const ub = getUnrotatedShapeBounds(orig);
-    const cx = (ub.minX + ub.maxX) / 2;
-    const cy = (ub.minY + ub.maxY) / 2;
-
-    const newCenter = rotatePoint(cx, cy, pivot.x, pivot.y, deltaAngle);
-    translateShape(copy, newCenter.x - cx, newCenter.y - cy);
-    copy.angle = normalizeAngle(origAngle + deltaAngle);
-    return copy;
-}
-
-function resizeShapeFromSnapshot(
-    ctx: CanvasRenderingContext2D,
-    target: Shapes,
-    orig: Shapes,
-    initBounds: BoundingBox,
-    initAngle: number,
-    handle: ResizeHandle,
-    mouseX: number,
-    mouseY: number,
-    isSingle: boolean
-) {
-    const oldCx = (initBounds.minX + initBounds.maxX) / 2;
-    const oldCy = (initBounds.minY + initBounds.maxY) / 2;
-
-    // For a rotated single shape, transform mouse into the shape's local unrotated space
-    let effectiveMouseX = mouseX;
-    let effectiveMouseY = mouseY;
-    if (isSingle && initAngle !== 0) {
-        const localMouse = rotatePoint(mouseX, mouseY, oldCx, oldCy, -initAngle);
-        effectiveMouseX = localMouse.x;
-        effectiveMouseY = localMouse.y;
-    }
-
-    // Allow x1 > x2 and y1 > y2 so dragging past the opposite edge flips smoothly
-    let x1 = initBounds.minX;
-    let x2 = initBounds.maxX;
-    let y1 = initBounds.minY;
-    let y2 = initBounds.maxY;
-
-    if (handle.includes("w")) x1 = effectiveMouseX;
-    if (handle.includes("e")) x2 = effectiveMouseX;
-    if (handle.includes("n")) y1 = effectiveMouseY;
-    if (handle.includes("s")) y2 = effectiveMouseY;
-
-    const oldW = initBounds.maxX - initBounds.minX;
-    const oldH = initBounds.maxY - initBounds.minY;
-    const newW = x2 - x1; // Negative when flipped horizontally
-    const newH = y2 - y1; // Negative when flipped vertically
-
-    const mapX = (px: number) => (oldW === 0 ? x1 : x1 + ((px - initBounds.minX) / oldW) * newW);
-    const mapY = (py: number) => (oldH === 0 ? y1 : y1 + ((py - initBounds.minY) / oldH) * newH);
-
-    // Pin opposite edge in world space when resizing a rotated single shape
-    const applyRotatedAnchorCompensation = () => {
-        if (!isSingle || initAngle === 0) return;
-        const newUb = getUnrotatedShapeBounds(target);
-        const newLocalCx = (newUb.minX + newUb.maxX) / 2;
-        const newLocalCy = (newUb.minY + newUb.maxY) / 2;
-        const newWorldCenter = rotatePoint(newLocalCx, newLocalCy, oldCx, oldCy, initAngle);
-        translateShape(target, newWorldCenter.x - newLocalCx, newWorldCenter.y - newLocalCy);
-    };
-
-    // Multi-select group containing an already-rotated child: scale uniformly & keep center mapped
-    if (!isSingle && (orig.angle ?? 0) !== 0) {
-        const origUb = getUnrotatedShapeBounds(orig);
-        const origCx = (origUb.minX + origUb.maxX) / 2;
-        const origCy = (origUb.minY + origUb.maxY) / 2;
-        const nextCx = mapX(origCx);
-        const nextCy = mapY(origCy);
-
-        const sx = Math.abs(newW) / Math.max(oldW, 1);
-        const sy = Math.abs(newH) / Math.max(oldH, 1);
-        const scaleFactor =
-            handle === "e" || handle === "w"
-                ? sx
-                : handle === "n" || handle === "s"
-                  ? sy
-                  : (sx + sy) / 2;
-
-        const scalePoint = (px: number, py: number) => ({
-            x: nextCx + (px - origCx) * scaleFactor,
-            y: nextCy + (py - origCy) * scaleFactor,
-        });
-
-        const flippedOdd = (newW < 0) !== (newH < 0);
-        target.angle = flippedOdd ? normalizeAngle(-(orig.angle ?? 0)) : orig.angle;
-
-        if (target.type === "rect" && orig.type === "rect") {
-            const w = Math.abs(orig.width) * scaleFactor;
-            const h = Math.abs(orig.height) * scaleFactor;
-            target.startX = nextCx - w / 2;
-            target.startY = nextCy - h / 2;
-            target.width = w;
-            target.height = h;
-            return;
-        }
-        if (target.type === "text" && orig.type === "text") {
-            const nextFontSize = Math.max(
-                MIN_FONT_SIZE,
-                Math.min(MAX_FONT_SIZE, (orig.fontSize ?? DEFAULT_FONT_SIZE) * Math.max(scaleFactor, 0.1))
-            );
-            const { width, height } = measureTextBounds(
-                ctx,
-                orig.text,
-                nextFontSize,
-                orig.fontFamily ?? "sans"
-            );
-            target.fontSize = nextFontSize;
-            target.width = width;
-            target.height = height;
-            target.startX = nextCx - width / 2;
-            target.startY = nextCy - height / 2;
-            return;
-        }
-        if (target.type === "freedraw" && orig.type === "freedraw") {
-            target.points = orig.points.map((p) => scalePoint(p.x, p.y));
-            return;
-        }
-        if (
-            (target.type === "circle" && orig.type === "circle") ||
-            (target.type === "diamond" && orig.type === "diamond") ||
-            (target.type === "line" && orig.type === "line") ||
-            (target.type === "arrow" && orig.type === "arrow") ||
-            (target.type === "triangle" && orig.type === "triangle")
-        ) {
-            const p1 = scalePoint(orig.startX, orig.startY);
-            const p2 = scalePoint(orig.endX, orig.endY);
-            target.startX = p1.x;
-            target.startY = p1.y;
-            target.endX = p2.x;
-            target.endY = p2.y;
-            return;
-        }
-    }
-
-    if (target.type === "rect" && orig.type === "rect") {
-        const p1x = mapX(orig.startX);
-        const p1y = mapY(orig.startY);
-        const p2x = mapX(orig.startX + orig.width);
-        const p2y = mapY(orig.startY + orig.height);
-
-        target.startX = Math.min(p1x, p2x);
-        target.startY = Math.min(p1y, p2y);
-        target.width = Math.abs(p2x - p1x);
-        target.height = Math.abs(p2y - p1y);
-        applyRotatedAnchorCompensation();
-        return;
-    }
-
-    if (target.type === "text" && orig.type === "text") {
-        const ratio =
-            handle === "e" || handle === "w"
-                ? Math.abs(newW) / Math.max(oldW, 1)
-                : Math.abs(newH) / Math.max(oldH, 1);
-
-        const nextFontSize = Math.max(
-            MIN_FONT_SIZE,
-            Math.min(MAX_FONT_SIZE, (orig.fontSize ?? DEFAULT_FONT_SIZE) * Math.max(ratio, 0.1))
-        );
-        const { width, height } = measureTextBounds(
-            ctx,
-            orig.text,
-            nextFontSize,
-            orig.fontFamily ?? "sans"
-        );
-
-        target.fontSize = nextFontSize;
-        target.width = width;
-        target.height = height;
-
-        if (isSingle) {
-            const flippedX = x2 < x1;
-            const flippedY = y2 < y1;
-
-            if (handle.includes("w")) {
-                target.startX = flippedX ? initBounds.maxX : initBounds.maxX - width;
-            } else if (handle.includes("e")) {
-                target.startX = flippedX ? initBounds.minX - width : initBounds.minX;
-            } else {
-                target.startX = orig.startX;
-            }
-
-            if (handle.includes("n")) {
-                target.startY = flippedY ? initBounds.maxY : initBounds.maxY - height;
-            } else if (handle.includes("s")) {
-                target.startY = flippedY ? initBounds.minY - height : initBounds.minY;
-            } else {
-                target.startY = orig.startY;
-            }
-
-            applyRotatedAnchorCompensation();
-            return;
-        }
-
-        const p1x = mapX(orig.startX);
-        const p1y = mapY(orig.startY);
-        const p2x = mapX(orig.startX + orig.width);
-        const p2y = mapY(orig.startY + orig.height);
-
-        target.startX = Math.min(p1x, p2x);
-        target.startY = Math.min(p1y, p2y);
-        return;
-    }
-
-    if (target.type === "freedraw" && orig.type === "freedraw") {
-        target.points = orig.points.map((p) => ({
-            x: mapX(p.x),
-            y: mapY(p.y),
-        }));
-        applyRotatedAnchorCompensation();
-        return;
-    }
-
-    if (
-        (target.type === "circle" && orig.type === "circle") ||
-        (target.type === "diamond" && orig.type === "diamond") ||
-        (target.type === "line" && orig.type === "line") ||
-        (target.type === "arrow" && orig.type === "arrow") ||
-        (target.type === "triangle" && orig.type === "triangle")
-    ) {
-        target.startX = mapX(orig.startX);
-        target.startY = mapY(orig.startY);
-        target.endX = mapX(orig.endX);
-        target.endY = mapY(orig.endY);
-        applyRotatedAnchorCompensation();
-    }
-}
-
-function measureTextBounds(
-    ctx: CanvasRenderingContext2D,
-    text: string,
-    fontSize: number,
-    fontFamily: FontFamily = "sans"
-) {
-    ctx.save();
-    ctx.font = `${fontSize}px ${getFontFamilyCSS(fontFamily)}`;
-    const lines = text.split("\n");
-    let maxWidth = 0;
-    for (const line of lines) {
-        const w = ctx.measureText(line).width;
-        if (w > maxWidth) maxWidth = w;
-    }
-    ctx.restore();
-
-    const lineHeight = fontSize * 1.25;
-    return {
-        width: Math.max(maxWidth, fontSize * 0.6),
-        height: Math.max(lines.length * lineHeight, lineHeight),
-    };
-}
-
-function drawTrianglePath(
-    ctx: CanvasRenderingContext2D,
-    startX: number,
-    startY: number,
-    endX: number,
-    endY: number,
-    hasFill: boolean,
-    baseAlpha: number,
-    fillAlpha: number
-) {
-    const topX = (startX + endX) / 2;
-    const topY = startY;
-
-    ctx.beginPath();
-    ctx.moveTo(topX, topY);
-    ctx.lineTo(endX, endY);
-    ctx.lineTo(startX, endY);
-    ctx.closePath();
-    if (hasFill) {
-        ctx.globalAlpha = fillAlpha;
-        ctx.fill();
-        ctx.globalAlpha = baseAlpha;
-    }
-    ctx.stroke();
 }

@@ -94,7 +94,8 @@ const baseElementSchema = z.object({
     roundness: finiteNumber.min(0).max(100).optional(),
     // Forward-compatible fields for upcoming editor phases
     angle: finiteNumber.optional(),
-    locked: z.boolean().optional()
+    locked: z.boolean().optional(),
+    groupIds: z.array(z.string().min(1).max(128)).max(20).optional()
 });
 
 export const rectShapeSchema = baseElementSchema.extend({

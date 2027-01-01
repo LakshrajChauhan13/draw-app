@@ -4,6 +4,7 @@ import { WSMessageListener } from "@/ContextAPI/WebSocketContextProvider";
 import {
     CanvasEngine,
     CanvasTheme,
+    ContextMenuRequest,
     DEFAULT_SHAPE_STYLE,
     Shapes,
     ShapeStyle,
@@ -57,6 +58,7 @@ import {
 import { useRouter } from "next/navigation";
 import { AlertDialogNew } from "./AlertDialogNew";
 import { PropertiesPanel } from "./PropertiesPanel";
+import { CanvasContextMenu } from "./CanvasContextMenu";
 import {
     exportToJSON,
     exportToPNG,
@@ -118,6 +120,7 @@ export function Canvas({
     const [selfUserId, setSelfUserId] = useState<string | null>(null);
     const [participants, setParticipants] = useState<RoomParticipant[]>([]);
     const [followingUserId, setFollowingUserId] = useState<string | null>(null);
+    const [contextMenu, setContextMenu] = useState<ContextMenuRequest | null>(null);
 
     // Properties panel + undo/redo state
     const [activeStyle, setActiveStyle] = useState<ShapeStyle>(DEFAULT_SHAPE_STYLE);
@@ -167,6 +170,7 @@ export function Canvas({
                     setTextValue(req.initialText);
                 },
                 onFollowChange: (uid) => setFollowingUserId(uid),
+                onContextMenu: (req) => setContextMenu(req),
                 onToolChange: (tool) => setCurrentTool(tool),
                 onSelectionChange: (selected) => setSelectedShapes(selected),
                 onHistoryChange: (u, r) => {
@@ -309,12 +313,10 @@ export function Canvas({
                     engine.addRemoteShape(data.payload.drawing, data.payload.roomRevision);
                 }
 
-                // Single-shape live styling, drag/resize, and live text editing
                 if (data.type === "shape-updated" && data.payload?.shape) {
                     engine.updateRemoteShape(data.payload.shape, data.payload.roomRevision);
                 }
 
-                // Batched multi-shape drag/resize/styling
                 if (data.type === "shapes-updated" && Array.isArray(data.payload?.shapes)) {
                     engine.updateRemoteShapes(data.payload.shapes, data.payload.roomRevision);
                 }
@@ -371,6 +373,7 @@ export function Canvas({
     }, [subscribe]);
 
     const handleToolChange = (tool: ShapeType) => {
+        setContextMenu(null);
         setCurrentTool(tool);
         engineRef.current?.setTool(tool);
     };
@@ -536,9 +539,43 @@ export function Canvas({
     const isDrawingTool = !["hand", "selection", "eraser"].includes(currentTool);
     const showPropertiesPanel = !isReadOnly && (selectedShapes.length > 0 || isDrawingTool);
 
+    const canGroup = engineRef.current?.canGroupSelected() ?? false;
+    const canUngroup = engineRef.current?.canUngroupSelected() ?? false;
+    const allLocked = engineRef.current?.areSelectedLocked() ?? false;
+
     return (
         <div className="relative w-screen h-[100dvh] overflow-hidden select-none">
             <canvas ref={canvasRef} className="block w-full h-full touch-none" />
+
+            <CanvasContextMenu
+                menu={contextMenu}
+                isReadOnly={isReadOnly}
+                hasSelection={selectedShapes.length > 0}
+                hasClipboard={engineRef.current?.hasClipboard() ?? false}
+                canGroup={canGroup}
+                canUngroup={canUngroup}
+                allLocked={allLocked}
+                showGrid={showGrid}
+                theme={theme}
+                onClose={() => setContextMenu(null)}
+                onCopy={() => engineRef.current?.copySelected()}
+                onPasteHere={(wx, wy) => engineRef.current?.pasteAt(wx, wy)}
+                onDuplicate={() => engineRef.current?.duplicateSelected()}
+                onGroup={() => engineRef.current?.groupSelected()}
+                onUngroup={() => engineRef.current?.ungroupSelected()}
+                onToggleLock={() => engineRef.current?.toggleLockSelected()}
+                onBringToFront={() => engineRef.current?.bringToFront()}
+                onBringForward={() => engineRef.current?.bringForward()}
+                onSendBackward={() => engineRef.current?.sendBackward()}
+                onSendToBack={() => engineRef.current?.sendToBack()}
+                onDelete={() => engineRef.current?.deleteSelected()}
+                onSelectAll={() => engineRef.current?.selectAll()}
+                onToggleGrid={handleToggleGrid}
+                onToggleTheme={handleToggleTheme}
+                onResetZoom={() => engineRef.current?.resetZoom()}
+                onExportPNG={handleExportPNG}
+                onExportJSON={handleExportJSON}
+            />
 
             {followingUserId && (() => {
                 const leader = participants.find((p) => p.userId === followingUserId);
@@ -557,7 +594,6 @@ export function Canvas({
                 );
             })()}
 
-            {/* Seamless Inline Text Editor */}
             {textEdit && (
                 <textarea
                     ref={textInputRef}
@@ -590,12 +626,13 @@ export function Canvas({
                 />
             )}
 
-            {/* Left Properties Panel */}
             <PropertiesPanel
                 currentTool={currentTool}
                 activeStyle={activeStyle}
                 selectedShapes={selectedShapes}
                 showPanel={showPropertiesPanel}
+                canGroup={canGroup}
+                canUngroup={canUngroup}
                 onStyleChange={handleStyleChange}
                 onBringToFront={() => engineRef.current?.bringToFront()}
                 onBringForward={() => engineRef.current?.bringForward()}
@@ -603,6 +640,9 @@ export function Canvas({
                 onSendToBack={() => engineRef.current?.sendToBack()}
                 onDuplicate={() => engineRef.current?.duplicateSelected()}
                 onDelete={() => engineRef.current?.deleteSelected()}
+                onToggleLock={() => engineRef.current?.toggleLockSelected()}
+                onGroup={() => engineRef.current?.groupSelected()}
+                onUngroup={() => engineRef.current?.ungroupSelected()}
             />
 
             {/* Top-left Menu Dropdown + Leave button */}
