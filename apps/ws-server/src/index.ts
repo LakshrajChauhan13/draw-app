@@ -296,6 +296,14 @@ async function startWebSocketServer() {
                         });
                         return;
                     }
+
+                    if (data.type === "shapes-moving") {
+                        broadcastToOthers(room, socket, {
+                            type: "shapes-updated",
+                            payload: { shapes: data.payload.shapes },
+                        });
+                        return;
+                    }
                 }
 
                 // --- ROOM LIFECYCLE & SYNC ---
@@ -534,6 +542,72 @@ async function startWebSocketServer() {
                                         roomRevision: updatedRoom.revision,
                                         shapeId: incoming.id,
                                         version: nextVersion,
+                                    },
+                                })
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                // FIX 2: Moved OUTSIDE "update-shape" as its own top-level handler
+                if (data.type === "update-shapes") {
+                    const incomingShapes = data.payload.shapes;
+                    room.revision += 1;
+                    const nextRevision = room.revision;
+
+                    const shapesToBroadcast: Shapes[] = incomingShapes.map((s) => ({
+                        ...s,
+                        version: (s.version ?? 0) + 1,
+                        isDeleted: false,
+                    }));
+
+                    // 1. Single instant broadcast for the whole group
+                    broadcastToOthers(room, socket, {
+                        type: "shapes-updated",
+                        payload: {
+                            shapes: shapesToBroadcast,
+                            roomRevision: nextRevision,
+                        },
+                    });
+
+                    // 2. Single batched Prisma transaction for all moved/resized shapes
+                    enqueueRoomDbWrite(room, async () => {
+                        // Spread array loses tuple positioning in TS, so read results[0] explicitly
+                        const results = await client.$transaction([
+                            client.room.update({
+                                where: { id: roomId },
+                                data: { revision: { increment: 1 } },
+                                select: { revision: true },
+                            }),
+                            ...shapesToBroadcast.map((shape) =>
+                                client.sceneElement.updateMany({
+                                    where: {
+                                        roomId,
+                                        elementId: shape.id,
+                                        isDeleted: false,
+                                    },
+                                    data: {
+                                        type: shape.type,
+                                        data: shape as unknown as Prisma.InputJsonValue,
+                                        ...(shape.orderKey ? { orderKey: shape.orderKey } : {}),
+                                        version: { increment: 1 },
+                                        revision: nextRevision,
+                                        updatedBy: validUserId,
+                                    },
+                                })
+                            ),
+                        ]);
+
+                        const updatedRoom = results[0] as { revision: number };
+
+                        if (data.opId && socket.readyState === WebSocket.OPEN) {
+                            socket.send(
+                                JSON.stringify({
+                                    type: "ack",
+                                    payload: {
+                                        opId: data.opId,
+                                        roomRevision: updatedRoom.revision,
                                     },
                                 })
                             );

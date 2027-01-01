@@ -212,6 +212,19 @@ export const wsClientMessageSchema = z.discriminatedUnion("type", [
         })
     }),
     z.object({
+        type: z.literal("shapes-moving"),
+        payload: z.object({
+            shapes: z.array(shapeSchema).min(1).max(500)
+        })
+    }),
+    z.object({
+        type: z.literal("update-shapes"),
+        opId: z.string().min(1).max(128).optional(),
+        payload: z.object({
+            shapes: z.array(shapeSchema).min(1).max(500)
+        })
+    }),
+    z.object({
         type: z.literal("delete-shape"),
         opId: z.string().min(1).max(128).optional(),
         payload: z.object({
@@ -302,6 +315,13 @@ export const wsServerMessageSchema = z.discriminatedUnion("type", [
         type: z.literal("shape-updated"),
         payload: z.object({
             shape: shapeSchema,
+            roomRevision: z.number().int().nonnegative().optional()
+        })
+    }),
+    z.object({
+        type: z.literal("shapes-updated"),
+        payload: z.object({
+            shapes: z.array(shapeSchema),
             roomRevision: z.number().int().nonnegative().optional()
         })
     }),

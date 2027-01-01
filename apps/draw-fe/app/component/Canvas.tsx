@@ -8,9 +8,9 @@ import {
     Shapes,
     ShapeStyle,
     TextEditRequest,
-    getColorForUser, 
+    getColorForUser,
     RoomParticipant,
-    getFontFamilyCSS
+    getFontFamilyCSS,
 } from "@/draw";
 import { useEffect, useRef, useState } from "react";
 import { ReadyState, SendMessage } from "react-use-websocket";
@@ -52,7 +52,7 @@ import {
     Type,
     Undo2,
     Upload,
-    Eye
+    Eye,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { AlertDialogNew } from "./AlertDialogNew";
@@ -94,7 +94,7 @@ export function Canvas({
     accessMode,
     admin,
     initialRevision,
-    readyState
+    readyState,
 }: {
     roomId: string;
     sendMessage: SendMessage;
@@ -148,17 +148,10 @@ export function Canvas({
         { name: "eraser", icon: <Eraser className="w-4 h-4" /> },
     ];
 
-    // 1. Mount CanvasEngine & join room once
+    // 1. Mount CanvasEngine once
     useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
-
-        // sendMessage(
-        //     JSON.stringify({
-        //         type: "join",
-        //         payload: { roomId },
-        //     })
-        // );
 
         const engine = new CanvasEngine(
             canvas,
@@ -268,7 +261,7 @@ export function Canvas({
         return () => window.removeEventListener("keydown", onKeyDown);
     }, [isReadOnly]);
 
-// 5. Handle EVERY incoming WebSocket message directly via pub/sub (zero dropped frames)
+    // 5. Handle EVERY incoming WebSocket message directly via pub/sub (zero dropped frames)
     useEffect(() => {
         return subscribe((event) => {
             if (typeof event.data !== "string") return;
@@ -316,8 +309,14 @@ export function Canvas({
                     engine.addRemoteShape(data.payload.drawing, data.payload.roomRevision);
                 }
 
+                // Single-shape live styling, drag/resize, and live text editing
                 if (data.type === "shape-updated" && data.payload?.shape) {
                     engine.updateRemoteShape(data.payload.shape, data.payload.roomRevision);
+                }
+
+                // Batched multi-shape drag/resize/styling
+                if (data.type === "shapes-updated" && Array.isArray(data.payload?.shapes)) {
+                    engine.updateRemoteShapes(data.payload.shapes, data.payload.roomRevision);
                 }
 
                 if (data.type === "shape-reordered" && data.payload) {
@@ -477,17 +476,22 @@ export function Canvas({
             if (isIncrease || isDecrease) {
                 e.preventDefault();
                 const delta = isIncrease ? FONT_STEP : -FONT_STEP;
-                setTextEdit((prev) =>
-                    prev
-                        ? {
-                              ...prev,
-                              fontSize: Math.max(
-                                  MIN_FONT_SIZE,
-                                  Math.min(MAX_FONT_SIZE, prev.fontSize + delta)
-                              ),
-                          }
-                        : null
-                );
+                if (textEdit) {
+                    const nextFontSize = Math.max(
+                        MIN_FONT_SIZE,
+                        Math.min(MAX_FONT_SIZE, textEdit.fontSize + delta)
+                    );
+                    setTextEdit({ ...textEdit, fontSize: nextFontSize });
+                    engineRef.current?.emitLiveTextPreview(
+                        textEdit.shapeId,
+                        textValue,
+                        textEdit.worldX,
+                        textEdit.worldY,
+                        nextFontSize,
+                        textEdit.fontFamily,
+                        textEdit.textAlign
+                    );
+                }
                 return;
             }
         }
@@ -676,7 +680,7 @@ export function Canvas({
                 />
             </div>
 
-            {/* Top-right Access Mode Badge */}
+            {/* Top-right Collaborators + Access Mode Badge */}
             <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-50 flex gap-2">
                 {participants.length > 0 && (
                     <DropdownMenu>
@@ -709,52 +713,52 @@ export function Canvas({
 
                         <DropdownMenuContent align="end" className="w-60 p-1.5">
                             <DropdownMenuGroup>
-                            <DropdownMenuLabel className="text-xs font-normal text-muted-foreground text-center py-1.5">
-                                Click on user to follow
-                            </DropdownMenuLabel>
-                            <DropdownMenuSeparator />
-                            <div className="max-h-60 overflow-y-auto space-y-0.5">
-                                {participants.map((p) => {
-                                    const isSelf = p.userId === selfUserId;
-                                    const isFollowing = followingUserId === p.userId;
-                                    return (
-                                        <DropdownMenuItem
-                                            key={p.userId}
-                                            disabled={isSelf}
-                                            onClick={() =>
-                                                engineRef.current?.followUser(isFollowing ? null : p.userId)
-                                            }
-                                            className={`flex items-center justify-between gap-2 px-2 py-2 rounded-md text-xs ${
-                                                isSelf ? "opacity-75 cursor-default" : "cursor-pointer"
-                                            } ${isFollowing ? "bg-blue-500/15 text-blue-300" : ""}`}
-                                        >
-                                            <span className="flex items-center gap-2.5 min-w-0">
-                                                <span
-                                                    style={{ backgroundColor: p.color }}
-                                                    className="h-6 w-6 shrink-0 rounded-full text-[11px] font-bold text-white flex items-center justify-center"
-                                                >
-                                                    {p.username.slice(0, 1).toUpperCase()}
+                                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground text-center py-1.5">
+                                    Click on user to follow
+                                </DropdownMenuLabel>
+                                <DropdownMenuSeparator />
+                                <div className="max-h-60 overflow-y-auto space-y-0.5">
+                                    {participants.map((p) => {
+                                        const isSelf = p.userId === selfUserId;
+                                        const isFollowing = followingUserId === p.userId;
+                                        return (
+                                            <DropdownMenuItem
+                                                key={p.userId}
+                                                disabled={isSelf}
+                                                onClick={() =>
+                                                    engineRef.current?.followUser(isFollowing ? null : p.userId)
+                                                }
+                                                className={`flex items-center justify-between gap-2 px-2 py-2 rounded-md text-xs ${
+                                                    isSelf ? "opacity-75 cursor-default" : "cursor-pointer"
+                                                } ${isFollowing ? "bg-blue-500/15 text-blue-300" : ""}`}
+                                            >
+                                                <span className="flex items-center gap-2.5 min-w-0">
+                                                    <span
+                                                        style={{ backgroundColor: p.color }}
+                                                        className="h-6 w-6 shrink-0 rounded-full text-[11px] font-bold text-white flex items-center justify-center"
+                                                    >
+                                                        {p.username.slice(0, 1).toUpperCase()}
+                                                    </span>
+                                                    <span className="truncate font-medium">{p.username}</span>
                                                 </span>
-                                                <span className="truncate font-medium">{p.username}</span>
-                                            </span>
-                                            {isSelf ? (
-                                                <span className="text-[11px] text-muted-foreground shrink-0">
-                                                    (You)
-                                                </span>
-                                            ) : isFollowing ? (
-                                                <span className="text-[10px] font-mono text-blue-400 shrink-0">
-                                                    Following
-                                                </span>
-                                            ) : null}
-                                        </DropdownMenuItem>
-                                    );
-                                })}
-                            </div>
+                                                {isSelf ? (
+                                                    <span className="text-[11px] text-muted-foreground shrink-0">
+                                                        (You)
+                                                    </span>
+                                                ) : isFollowing ? (
+                                                    <span className="text-[10px] font-mono text-blue-400 shrink-0">
+                                                        Following
+                                                    </span>
+                                                ) : null}
+                                            </DropdownMenuItem>
+                                        );
+                                    })}
+                                </div>
                             </DropdownMenuGroup>
                         </DropdownMenuContent>
                     </DropdownMenu>
                 )}
-                
+
                 {admin ? (
                     <DropdownMenu>
                         <DropdownMenuTrigger

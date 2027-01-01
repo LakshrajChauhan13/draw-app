@@ -1,7 +1,7 @@
 import { ShapeType } from "@/app/component/Canvas";
 import {
     BoundingBox,
-    doesShapeIntersectBox,
+    isShapeContainedInBox,
     getCombinedBounds,
     getResizeHandleAtPosition,
     getShapeAtPosition,
@@ -9,6 +9,8 @@ import {
     HANDLE_SIZE,
     ResizeHandle,
     SELECTION_PADDING,
+    getCursorForHandle,
+    isPointInSelectionBox,
 } from "@/utils/hitDetection";
 import {
     FillStyle,
@@ -112,9 +114,9 @@ export function getFontFamilyCSS(fontFamily?: FontFamily): string {
         case "hand":
             return '"Comic Sans MS", "Segoe Print", "Bradley Hand", cursive';
         case "mono":
-            return 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+            return "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
         default:
-            return 'ui-sans-serif, system-ui, -apple-system, sans-serif';
+            return "ui-sans-serif, system-ui, -apple-system, sans-serif";
     }
 }
 
@@ -208,7 +210,9 @@ export class CanvasEngine {
     private selectedIds: Set<string> = new Set();
     private actionSnapshot: Map<string, Shapes> = new Map();
     private activeHandle: ResizeHandle | null = null;
+    private resizeInitialBounds: BoundingBox | null = null;
     private marqueeBox: BoundingBox | null = null;
+    private marqueeBaseSelection: Set<string> = new Set();
     private currentFreedrawPoints: Point[] = [];
     private erasingIds: Set<string> = new Set();
     private eraserTrail: EraserTrailPoint[] = [];
@@ -499,6 +503,13 @@ export class CanvasEngine {
     }
 
     public setCollaboratorPreview(shape: Shapes | null, userId: string = "remote") {
+        if (shape === null) {
+            const existing = this.remotePresences.get(userId);
+            if (!existing || existing.previewShape === null) return;
+            existing.previewShape = null;
+            this.render();
+            return;
+        }
         const presence = this.getOrCreatePresence(userId);
         presence.previewShape = shape;
         this.render();
@@ -609,15 +620,7 @@ export class CanvasEngine {
         const after = selected.map((s) => structuredClone(s));
 
         this.pushHistory({ type: "update", before, after });
-        for (const s of selected) {
-            this.sendMessage(
-                JSON.stringify({
-                    type: "update-shape",
-                    opId: crypto.randomUUID(),
-                    payload: { shape: s },
-                })
-            );
-        }
+        this.emitCommittedUpdates(selected);
 
         this.notifySelectionChange();
         this.render();
@@ -660,21 +663,17 @@ export class CanvasEngine {
                 break;
             }
             case "update": {
+                const restoredShapes: Shapes[] = [];
                 for (const prev of entry.before) {
                     const idx = this.shapes.findIndex((s) => s.id === prev.id);
                     if (idx !== -1) {
                         const restored = structuredClone(prev);
                         restored.version = this.shapes[idx]!.version;
                         this.shapes[idx] = restored;
-                        this.sendMessage(
-                            JSON.stringify({
-                                type: "update-shape",
-                                opId: crypto.randomUUID(),
-                                payload: { shape: restored },
-                            })
-                        );
+                        restoredShapes.push(restored);
                     }
                 }
+                this.emitCommittedUpdates(restoredShapes);
                 break;
             }
             case "reorder": {
@@ -726,21 +725,17 @@ export class CanvasEngine {
                 break;
             }
             case "update": {
+                const restoredShapes: Shapes[] = [];
                 for (const next of entry.after) {
                     const idx = this.shapes.findIndex((s) => s.id === next.id);
                     if (idx !== -1) {
                         const restored = structuredClone(next);
                         restored.version = this.shapes[idx]!.version;
                         this.shapes[idx] = restored;
-                        this.sendMessage(
-                            JSON.stringify({
-                                type: "update-shape",
-                                opId: crypto.randomUUID(),
-                                payload: { shape: restored },
-                            })
-                        );
+                        restoredShapes.push(restored);
                     }
                 }
+                this.emitCommittedUpdates(restoredShapes);
                 break;
             }
             case "reorder": {
@@ -960,13 +955,7 @@ export class CanvasEngine {
                     after: [structuredClone(existing)],
                 });
                 this.render();
-                this.sendMessage(
-                    JSON.stringify({
-                        type: "update-shape",
-                        opId: crypto.randomUUID(),
-                        payload: { shape: existing },
-                    })
-                );
+                this.emitCommittedUpdates([existing]);
             }
             return;
         }
@@ -1030,10 +1019,35 @@ export class CanvasEngine {
                 this.sortShapesByOrderKey();
             }
             if (this.selectedIds.has(updatedShape.id)) {
-                this.notifySelectionChange();
+                this.onSelectionChange?.(this.getSelectedShapes().map((s) => ({ ...s })));
             }
             this.render();
         }
+    }
+
+    public updateRemoteShapes(updatedShapes: Shapes[], roomRevision?: number) {
+        if (roomRevision !== undefined && roomRevision > this.roomRevision) {
+            this.roomRevision = roomRevision;
+        }
+
+        let orderChanged = false;
+        let selectionAffected = false;
+        const byId = new Map(updatedShapes.map((s) => [s.id, s]));
+
+        for (let i = 0; i < this.shapes.length; i++) {
+            const next = byId.get(this.shapes[i]!.id);
+            if (next) {
+                this.shapes[i] = next;
+                if (next.orderKey) orderChanged = true;
+                if (this.selectedIds.has(next.id)) selectionAffected = true;
+            }
+        }
+
+        if (orderChanged) this.sortShapesByOrderKey();
+        if (selectionAffected) {
+            this.onSelectionChange?.(this.getSelectedShapes().map((s) => ({ ...s })));
+        }
+        this.render();
     }
 
     public reorderRemoteShape(
@@ -1135,6 +1149,26 @@ export class CanvasEngine {
         if (now - this.lastViewportEmit >= FRAME_THROTTLE_MS) {
             this.lastViewportEmit = now;
             this.emitPresence({ viewport: this.getViewportSync() });
+        }
+    }
+
+    private emitCommittedUpdates(shapes: Shapes[]) {
+        if (shapes.length === 1) {
+            this.sendMessage(
+                JSON.stringify({
+                    type: "update-shape",
+                    opId: crypto.randomUUID(),
+                    payload: { shape: shapes[0] },
+                })
+            );
+        } else if (shapes.length > 1) {
+            this.sendMessage(
+                JSON.stringify({
+                    type: "update-shapes",
+                    opId: crypto.randomUUID(),
+                    payload: { shapes },
+                })
+            );
         }
     }
 
@@ -1334,19 +1368,29 @@ export class CanvasEngine {
             this.erasingIds.clear();
             this.eraserTrail = [];
         } else if (this.action === "moving" || this.action === "resizing") {
+            const restored: Shapes[] = [];
             for (const [id, snapshot] of this.actionSnapshot.entries()) {
                 const idx = this.shapes.findIndex((s) => s.id === id);
                 if (idx !== -1) {
                     this.shapes[idx] = snapshot;
-                    this.sendMessage(
-                        JSON.stringify({ type: "shape-moving", payload: { shape: snapshot } })
-                    );
+                    restored.push(snapshot);
                 }
+            }
+            if (restored.length === 1) {
+                this.sendMessage(
+                    JSON.stringify({ type: "shape-moving", payload: { shape: restored[0] } })
+                );
+            } else if (restored.length > 1) {
+                this.sendMessage(
+                    JSON.stringify({ type: "shapes-moving", payload: { shapes: restored } })
+                );
             }
             this.actionSnapshot.clear();
             this.activeHandle = null;
+            this.resizeInitialBounds = null;
         } else if (this.action === "marquee") {
             this.marqueeBox = null;
+            this.marqueeBaseSelection.clear();
             this.emitPresence({ marqueeBox: null });
         }
 
@@ -1516,15 +1560,8 @@ export class CanvasEngine {
                         );
                         textShape.width = width;
                         textShape.height = height;
-
-                        this.sendMessage(
-                            JSON.stringify({
-                                type: "update-shape",
-                                opId: crypto.randomUUID(),
-                                payload: { shape: textShape },
-                            })
-                        );
                     }
+                    this.emitCommittedUpdates(selectedTexts);
                     this.pushHistory({
                         type: "update",
                         before,
@@ -1553,14 +1590,8 @@ export class CanvasEngine {
             const before = selected.map((s) => structuredClone(s));
             for (const s of selected) {
                 translateShape(s, dx, dy);
-                this.sendMessage(
-                    JSON.stringify({
-                        type: "update-shape",
-                        opId: crypto.randomUUID(),
-                        payload: { shape: s },
-                    })
-                );
             }
+            this.emitCommittedUpdates(selected);
             this.pushHistory({
                 type: "update",
                 before,
@@ -1637,6 +1668,12 @@ export class CanvasEngine {
     };
 
     private onPointerDown = (e: PointerEvent) => {
+        // If user is typing in the inline text box, let this click blur & commit it cleanly
+        if (document.activeElement instanceof HTMLTextAreaElement) {
+            document.activeElement.blur();
+            return;
+        }
+
         this.lastClientX = e.clientX;
         this.lastClientY = e.clientY;
         this.hasMoved = false;
@@ -1701,22 +1738,36 @@ export class CanvasEngine {
 
         if (this.tool === "selection") {
             const selected = this.getSelectedShapes();
+            const selectionBounds = getCombinedBounds(selected);
 
-            if (selected.length === 1) {
+            // 1. Check 8 resize handles (4 corners + 4 edges) on single OR multi-selection
+            if (selectionBounds) {
                 const handle = getResizeHandleAtPosition(
                     world.x,
                     world.y,
-                    selected[0]!,
+                    selectionBounds,
                     this.viewport.scale
                 );
                 if (handle) {
                     this.action = "resizing";
                     this.activeHandle = handle;
+                    this.resizeInitialBounds = { ...selectionBounds };
+                    this.captureActionSnapshot(selected);
+                    return;
+                }
+
+                // 2. Clicking anywhere inside the active selection area drags the selection
+                if (
+                    !e.shiftKey &&
+                    isPointInSelectionBox(world.x, world.y, selectionBounds, this.viewport.scale)
+                ) {
+                    this.action = "moving";
                     this.captureActionSnapshot(selected);
                     return;
                 }
             }
 
+            // 3. Otherwise hit-test shapes under pointer
             const hit = getShapeAtPosition(world.x, world.y, this.shapes, this.viewport.scale);
 
             if (hit) {
@@ -1728,9 +1779,7 @@ export class CanvasEngine {
                     }
                     this.action = "none";
                 } else {
-                    if (!this.selectedIds.has(hit.id)) {
-                        this.selectedIds = new Set([hit.id]);
-                    }
+                    this.selectedIds = new Set([hit.id]);
                     this.action = "moving";
                     this.captureActionSnapshot(this.getSelectedShapes());
                 }
@@ -1739,8 +1788,12 @@ export class CanvasEngine {
                 return;
             }
 
+            // 4. Clicked empty space -> start marquee drag box
             if (!e.shiftKey) {
                 this.clearSelection();
+                this.marqueeBaseSelection.clear();
+            } else {
+                this.marqueeBaseSelection = new Set(this.selectedIds);
             }
             this.action = "marquee";
             this.marqueeBox = {
@@ -1749,7 +1802,10 @@ export class CanvasEngine {
                 minY: world.y,
                 maxY: world.y,
             };
-            this.emitPresence({ marqueeBox: this.marqueeBox, selectedIds: [] });
+            this.emitPresence({
+                marqueeBox: this.marqueeBox,
+                selectedIds: Array.from(this.selectedIds),
+            });
             this.render();
             return;
         }
@@ -1848,9 +1904,9 @@ export class CanvasEngine {
                 minY: Math.min(this.startY, world.y),
                 maxY: Math.max(this.startY, world.y),
             };
-            const matched = new Set<string>();
+            const matched = new Set<string>(this.marqueeBaseSelection);
             for (const s of this.shapes) {
-                if (doesShapeIntersectBox(s, this.marqueeBox)) {
+                if (isShapeContainedInBox(s, this.marqueeBox)) {
                     matched.add(s.id);
                 }
             }
@@ -1881,14 +1937,29 @@ export class CanvasEngine {
             return;
         }
 
-        if (this.action === "resizing" && this.selectedIds.size === 1 && this.activeHandle) {
-            const target = this.getSelectedShapes()[0];
-            if (!target) return;
-
+        if (
+            this.action === "resizing" &&
+            this.selectedIds.size > 0 &&
+            this.activeHandle &&
+            this.resizeInitialBounds
+        ) {
             this.hasMoved = true;
-            resizeShape(this.ctx, target, this.activeHandle, world.x, world.y);
+            const selected = this.getSelectedShapes();
+            for (const target of selected) {
+                const snapshot = this.actionSnapshot.get(target.id);
+                if (!snapshot) continue;
+                resizeShapeFromSnapshot(
+                    this.ctx,
+                    target,
+                    snapshot,
+                    this.resizeInitialBounds,
+                    this.activeHandle,
+                    world.x,
+                    world.y
+                );
+            }
             this.render();
-            this.emitThrottledMoves([target]);
+            this.emitThrottledMoves(selected);
             return;
         }
 
@@ -1923,6 +1994,7 @@ export class CanvasEngine {
         if (this.action === "marquee") {
             this.action = "none";
             this.marqueeBox = null;
+            this.marqueeBaseSelection.clear();
             this.emitPresence({
                 marqueeBox: null,
                 selectedIds: Array.from(this.selectedIds),
@@ -1964,18 +2036,10 @@ export class CanvasEngine {
                 const before = Array.from(this.actionSnapshot.values());
                 const after = selected.map((s) => structuredClone(s));
                 this.pushHistory({ type: "update", before, after });
-
-                for (const s of selected) {
-                    this.sendMessage(
-                        JSON.stringify({
-                            type: "update-shape",
-                            opId: crypto.randomUUID(),
-                            payload: { shape: s },
-                        })
-                    );
-                }
+                this.emitCommittedUpdates(selected);
             }
             this.actionSnapshot.clear();
+            this.resizeInitialBounds = null;
             this.action = "none";
             this.activeHandle = null;
             this.hasMoved = false;
@@ -2102,8 +2166,14 @@ export class CanvasEngine {
         const now = Date.now();
         if (now - this.lastMoveEmit >= FRAME_THROTTLE_MS) {
             this.lastMoveEmit = now;
-            for (const shape of shapes) {
-                this.sendMessage(JSON.stringify({ type: "shape-moving", payload: { shape } }));
+            if (shapes.length === 1) {
+                this.sendMessage(
+                    JSON.stringify({ type: "shape-moving", payload: { shape: shapes[0] } })
+                );
+            } else if (shapes.length > 1) {
+                this.sendMessage(
+                    JSON.stringify({ type: "shapes-moving", payload: { shapes } })
+                );
             }
         }
     }
@@ -2208,19 +2278,21 @@ export class CanvasEngine {
         }
 
         const selected = this.getSelectedShapes();
-        if (selected.length === 1) {
+        const selectionBounds = getCombinedBounds(selected);
+        if (selectionBounds) {
             const handle = getResizeHandleAtPosition(
                 worldX,
                 worldY,
-                selected[0]!,
+                selectionBounds,
                 this.viewport.scale
             );
-            if (handle === "nw" || handle === "se") {
-                this.canvas.style.cursor = "nwse-resize";
+            if (handle) {
+                this.canvas.style.cursor = getCursorForHandle(handle);
                 return;
             }
-            if (handle === "ne" || handle === "sw") {
-                this.canvas.style.cursor = "nesw-resize";
+            // Anywhere inside the selection bounding box shows the move cursor
+            if (isPointInSelectionBox(worldX, worldY, selectionBounds, this.viewport.scale)) {
+                this.canvas.style.cursor = "move";
                 return;
             }
         }
@@ -2374,37 +2446,20 @@ export class CanvasEngine {
 
         // Local selection box
         const selected = this.getSelectedShapes().filter((s) => s.id !== this.editingTextId);
-        if (selected.length > 0) {
+        const selectionBounds = getCombinedBounds(selected);
+        if (selectionBounds) {
             const handleSize = HANDLE_SIZE / scale;
+            const left = selectionBounds.minX - padding;
+            const top = selectionBounds.minY - padding;
+            const boxW = selectionBounds.maxX - selectionBounds.minX + padding * 2;
+            const boxH = selectionBounds.maxY - selectionBounds.minY + padding * 2;
 
             ctx.save();
-            ctx.strokeStyle = "#3b82f6";
-            ctx.lineWidth = 1.5 / scale;
-
-            if (selected.length === 1) {
-                const { minX, maxX, minY, maxY } = getShapeBounds(selected[0]!);
-                const left = minX - padding;
-                const top = minY - padding;
-                const boxW = maxX - minX + padding * 2;
-                const boxH = maxY - minY + padding * 2;
-
-                ctx.strokeRect(left, top, boxW, boxH);
-
-                const corners = [
-                    [left, top],
-                    [left + boxW, top],
-                    [left, top + boxH],
-                    [left + boxW, top + boxH],
-                ];
-
-                ctx.fillStyle = "#ffffff";
-                for (const [cx, cy] of corners) {
-                    ctx.fillRect(cx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
-                    ctx.strokeRect(cx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
-                }
-            } else {
+            // Subtle individual outlines when multiple shapes are selected
+            if (selected.length > 1) {
                 ctx.setLineDash([4 / scale, 4 / scale]);
-                ctx.strokeStyle = "rgba(59, 130, 246, 0.55)";
+                ctx.strokeStyle = "rgba(59, 130, 246, 0.5)";
+                ctx.lineWidth = 1 / scale;
                 for (const s of selected) {
                     const b = getShapeBounds(s);
                     ctx.strokeRect(
@@ -2414,18 +2469,32 @@ export class CanvasEngine {
                         b.maxY - b.minY + padding
                     );
                 }
+            }
 
-                const combined = getCombinedBounds(selected);
-                if (combined) {
-                    ctx.setLineDash([]);
-                    ctx.strokeStyle = "#3b82f6";
-                    ctx.strokeRect(
-                        combined.minX - padding,
-                        combined.minY - padding,
-                        combined.maxX - combined.minX + padding * 2,
-                        combined.maxY - combined.minY + padding * 2
-                    );
-                }
+            // Outer solid selection frame
+            ctx.setLineDash([]);
+            ctx.strokeStyle = "#3b82f6";
+            ctx.lineWidth = 1.5 / scale;
+            ctx.strokeRect(left, top, boxW, boxH);
+
+            // 4 corner handles + 4 edge midpoint handles
+            const midX = left + boxW / 2;
+            const midY = top + boxH / 2;
+            const handles = [
+                [left, top],
+                [left + boxW, top],
+                [left, top + boxH],
+                [left + boxW, top + boxH],
+                [midX, top],
+                [midX, top + boxH],
+                [left, midY],
+                [left + boxW, midY],
+            ];
+
+            ctx.fillStyle = "#ffffff";
+            for (const [hx, hy] of handles) {
+                ctx.fillRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
+                ctx.strokeRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
             }
             ctx.restore();
         }
@@ -2744,79 +2813,127 @@ function translateShape(shape: Shapes, dx: number, dy: number) {
     }
 }
 
-function resizeShape(
+function resizeShapeFromSnapshot(
     ctx: CanvasRenderingContext2D,
-    shape: Shapes,
+    target: Shapes,
+    orig: Shapes,
+    initBounds: BoundingBox,
     handle: ResizeHandle,
     mouseX: number,
     mouseY: number
 ) {
-    const oldBounds = getShapeBounds(shape);
-    let { minX, maxX, minY, maxY } = oldBounds;
+    // Allow x1 > x2 and y1 > y2 so dragging past the opposite edge flips smoothly
+    let x1 = initBounds.minX;
+    let x2 = initBounds.maxX;
+    let y1 = initBounds.minY;
+    let y2 = initBounds.maxY;
 
-    if (handle === "nw") {
-        minX = mouseX;
-        minY = mouseY;
-    } else if (handle === "ne") {
-        maxX = mouseX;
-        minY = mouseY;
-    } else if (handle === "sw") {
-        minX = mouseX;
-        maxY = mouseY;
-    } else if (handle === "se") {
-        maxX = mouseX;
-        maxY = mouseY;
-    }
+    if (handle.includes("w")) x1 = mouseX;
+    if (handle.includes("e")) x2 = mouseX;
+    if (handle.includes("n")) y1 = mouseY;
+    if (handle.includes("s")) y2 = mouseY;
 
-    if (shape.type === "rect") {
-        shape.startX = minX;
-        shape.startY = minY;
-        shape.width = maxX - minX;
-        shape.height = maxY - minY;
+    const oldW = initBounds.maxX - initBounds.minX;
+    const oldH = initBounds.maxY - initBounds.minY;
+    const newW = x2 - x1; // Negative when flipped horizontally
+    const newH = y2 - y1; // Negative when flipped vertically
+
+    const mapX = (px: number) => (oldW === 0 ? x1 : x1 + ((px - initBounds.minX) / oldW) * newW);
+    const mapY = (py: number) => (oldH === 0 ? y1 : y1 + ((py - initBounds.minY) / oldH) * newH);
+
+    if (target.type === "rect" && orig.type === "rect") {
+        const p1x = mapX(orig.startX);
+        const p1y = mapY(orig.startY);
+        const p2x = mapX(orig.startX + orig.width);
+        const p2y = mapY(orig.startY + orig.height);
+
+        target.startX = Math.min(p1x, p2x);
+        target.startY = Math.min(p1y, p2y);
+        target.width = Math.abs(p2x - p1x);
+        target.height = Math.abs(p2y - p1y);
         return;
     }
 
-    if (shape.type === "text") {
-        const oldH = Math.max(oldBounds.maxY - oldBounds.minY, 1);
-        const newH = Math.max(Math.abs(maxY - minY), 12);
-        const ratio = newH / oldH;
-        const newFontSize = Math.max(
-            MIN_FONT_SIZE,
-            Math.min(MAX_FONT_SIZE, (shape.fontSize ?? DEFAULT_FONT_SIZE) * ratio)
-        );
+    if (target.type === "text" && orig.type === "text") {
+        // Scale font proportionally without mirroring characters backwards
+        const ratio =
+            handle === "e" || handle === "w"
+                ? Math.abs(newW) / Math.max(oldW, 1)
+                : Math.abs(newH) / Math.max(oldH, 1);
 
+        const nextFontSize = Math.max(
+            MIN_FONT_SIZE,
+            Math.min(MAX_FONT_SIZE, (orig.fontSize ?? DEFAULT_FONT_SIZE) * Math.max(ratio, 0.1))
+        );
         const { width, height } = measureTextBounds(
             ctx,
-            shape.text,
-            newFontSize,
-            shape.fontFamily ?? "sans"
+            orig.text,
+            nextFontSize,
+            orig.fontFamily ?? "sans"
         );
-        shape.fontSize = newFontSize;
-        shape.startX = Math.min(minX, maxX);
-        shape.startY = Math.min(minY, maxY);
-        shape.width = width;
-        shape.height = height;
-        return;
-    }
 
-    if (shape.type === "freedraw") {
-        const oldW = oldBounds.maxX - oldBounds.minX;
-        const oldH = oldBounds.maxY - oldBounds.minY;
-        if (oldW === 0 || oldH === 0) return;
+        target.fontSize = nextFontSize;
+        target.width = width;
+        target.height = height;
 
-        const newW = maxX - minX;
-        const newH = maxY - minY;
-        for (const p of shape.points) {
-            p.x = minX + ((p.x - oldBounds.minX) / oldW) * newW;
-            p.y = minY + ((p.y - oldBounds.minY) / oldH) * newH;
+        const isSingleTextResize =
+            Math.abs(orig.startX - initBounds.minX) < 0.01 &&
+            Math.abs(orig.startY - initBounds.minY) < 0.01 &&
+            Math.abs(orig.width - oldW) < 0.01 &&
+            Math.abs(orig.height - oldH) < 0.01;
+
+        if (isSingleTextResize) {
+            const flippedX = x2 < x1;
+            const flippedY = y2 < y1;
+
+            if (handle.includes("w")) {
+                target.startX = flippedX ? initBounds.maxX : initBounds.maxX - width;
+            } else if (handle.includes("e")) {
+                target.startX = flippedX ? initBounds.minX - width : initBounds.minX;
+            } else {
+                target.startX = orig.startX;
+            }
+
+            if (handle.includes("n")) {
+                target.startY = flippedY ? initBounds.maxY : initBounds.maxY - height;
+            } else if (handle.includes("s")) {
+                target.startY = flippedY ? initBounds.minY - height : initBounds.minY;
+            } else {
+                target.startY = orig.startY;
+            }
+            return;
         }
+
+        const p1x = mapX(orig.startX);
+        const p1y = mapY(orig.startY);
+        const p2x = mapX(orig.startX + orig.width);
+        const p2y = mapY(orig.startY + orig.height);
+
+        target.startX = Math.min(p1x, p2x);
+        target.startY = Math.min(p1y, p2y);
         return;
     }
 
-    shape.startX = minX;
-    shape.startY = minY;
-    shape.endX = maxX;
-    shape.endY = maxY;
+    if (target.type === "freedraw" && orig.type === "freedraw") {
+        target.points = orig.points.map((p) => ({
+            x: mapX(p.x),
+            y: mapY(p.y),
+        }));
+        return;
+    }
+
+    if (
+        (target.type === "circle" && orig.type === "circle") ||
+        (target.type === "diamond" && orig.type === "diamond") ||
+        (target.type === "line" && orig.type === "line") ||
+        (target.type === "arrow" && orig.type === "arrow") ||
+        (target.type === "triangle" && orig.type === "triangle")
+    ) {
+        target.startX = mapX(orig.startX);
+        target.startY = mapY(orig.startY);
+        target.endX = mapX(orig.endX);
+        target.endY = mapY(orig.endY);
+    }
 }
 
 function measureTextBounds(

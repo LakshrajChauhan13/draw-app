@@ -1,6 +1,6 @@
 import { Shapes } from "@/draw";
 
-export type ResizeHandle = "nw" | "ne" | "sw" | "se";
+export type ResizeHandle = "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w";
 
 export type BoundingBox = {
     minX: number;
@@ -12,7 +12,23 @@ export type BoundingBox = {
 export const HANDLE_SIZE = 8;
 export const SELECTION_PADDING = 6;
 
-// Normalizes any shape into { minX, maxX, minY, maxY } even if drawn backwards
+export function getCursorForHandle(handle: ResizeHandle): string {
+    switch (handle) {
+        case "nw":
+        case "se":
+            return "nwse-resize";
+        case "ne":
+        case "sw":
+            return "nesw-resize";
+        case "n":
+        case "s":
+            return "ns-resize";
+        case "e":
+        case "w":
+            return "ew-resize";
+    }
+}
+
 export function getShapeBounds(shape: Shapes): BoundingBox {
     if (shape.type === "rect" || shape.type === "text") {
         return {
@@ -48,7 +64,6 @@ export function getShapeBounds(shape: Shapes): BoundingBox {
     };
 }
 
-// Combined bounding box for multi-selected shapes
 export function getCombinedBounds(shapes: Shapes[]): BoundingBox | null {
     if (shapes.length === 0) return null;
 
@@ -68,7 +83,17 @@ export function getCombinedBounds(shapes: Shapes[]): BoundingBox | null {
     return { minX, maxX, minY, maxY };
 }
 
-// Used by marquee drag-box selection
+// Excalidraw marquee rule: shape must be completely enclosed inside the drag box
+export function isShapeContainedInBox(shape: Shapes, box: BoundingBox): boolean {
+    const b = getShapeBounds(shape);
+    return (
+        b.minX >= box.minX &&
+        b.maxX <= box.maxX &&
+        b.minY >= box.minY &&
+        b.maxY <= box.maxY
+    );
+}
+
 export function doesShapeIntersectBox(shape: Shapes, box: BoundingBox): boolean {
     const b = getShapeBounds(shape);
     return !(
@@ -79,7 +104,59 @@ export function doesShapeIntersectBox(shape: Shapes, box: BoundingBox): boolean 
     );
 }
 
-// Shortest distance from point (px, py) to line segment (x1, y1)-(x2, y2)
+// Active only when a shape/group is ALREADY selected
+export function isPointInSelectionBox(
+    x: number,
+    y: number,
+    bounds: BoundingBox,
+    scale: number = 1
+): boolean {
+    const padding = SELECTION_PADDING / scale;
+    return (
+        x >= bounds.minX - padding &&
+        x <= bounds.maxX + padding &&
+        y >= bounds.minY - padding &&
+        y <= bounds.maxY + padding
+    );
+}
+
+// Checks 4 corner handles first, then all 4 edges
+export function getResizeHandleAtPosition(
+    x: number,
+    y: number,
+    bounds: BoundingBox,
+    scale: number = 1
+): ResizeHandle | null {
+    const padding = SELECTION_PADDING / scale;
+    const cornerRadius = HANDLE_SIZE / scale;
+    const edgeTolerance = 6 / scale;
+
+    const left = bounds.minX - padding;
+    const right = bounds.maxX + padding;
+    const top = bounds.minY - padding;
+    const bottom = bounds.maxY + padding;
+
+    const corners: { name: ResizeHandle; hx: number; hy: number }[] = [
+        { name: "nw", hx: left, hy: top },
+        { name: "ne", hx: right, hy: top },
+        { name: "sw", hx: left, hy: bottom },
+        { name: "se", hx: right, hy: bottom },
+    ];
+
+    for (const c of corners) {
+        if (Math.abs(x - c.hx) <= cornerRadius && Math.abs(y - c.hy) <= cornerRadius) {
+            return c.name;
+        }
+    }
+
+    if (x >= left && x <= right && Math.abs(y - top) <= edgeTolerance) return "n";
+    if (x >= left && x <= right && Math.abs(y - bottom) <= edgeTolerance) return "s";
+    if (y >= top && y <= bottom && Math.abs(x - left) <= edgeTolerance) return "w";
+    if (y >= top && y <= bottom && Math.abs(x - right) <= edgeTolerance) return "e";
+
+    return null;
+}
+
 function distanceToSegment(
     px: number,
     py: number,
@@ -102,36 +179,37 @@ function distanceToSegment(
     return Math.hypot(px - projX, py - projY);
 }
 
-// Checks if world point (x, y) hits any of the 4 corner handles (zoom-aware)
-export function getResizeHandleAtPosition(
-    x: number,
-    y: number,
-    shape: Shapes,
-    scale: number = 1
-): ResizeHandle | null {
-    const { minX, maxX, minY, maxY } = getShapeBounds(shape);
-    const padding = SELECTION_PADDING / scale;
-    const hitRadius = HANDLE_SIZE / scale;
+function crossSign(
+    p1x: number,
+    p1y: number,
+    p2x: number,
+    p2y: number,
+    p3x: number,
+    p3y: number
+): number {
+    return (p1x - p3x) * (p2y - p3y) - (p2x - p3x) * (p1y - p3y);
+}
 
-    const left = minX - padding;
-    const right = maxX + padding;
-    const top = minY - padding;
-    const bottom = maxY + padding;
+function isPointInTriangle(
+    px: number,
+    py: number,
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    cx: number,
+    cy: number
+): boolean {
+    const d1 = crossSign(px, py, ax, ay, bx, by);
+    const d2 = crossSign(px, py, bx, by, cx, cy);
+    const d3 = crossSign(px, py, cx, cy, ax, ay);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+}
 
-    const handles: { name: ResizeHandle; hx: number; hy: number }[] = [
-        { name: "nw", hx: left, hy: top },
-        { name: "ne", hx: right, hy: top },
-        { name: "sw", hx: left, hy: bottom },
-        { name: "se", hx: right, hy: bottom },
-    ];
-
-    for (const h of handles) {
-        if (Math.abs(x - h.hx) <= hitRadius && Math.abs(y - h.hy) <= hitRadius) {
-            return h.name;
-        }
-    }
-
-    return null;
+function isFilledShape(shape: Shapes): boolean {
+    return Boolean(shape.backgroundColor && shape.backgroundColor !== "transparent");
 }
 
 export const getShapeAtPosition = (
@@ -140,16 +218,37 @@ export const getShapeAtPosition = (
     shapes: Shapes[],
     scale: number = 1
 ): Shapes | null => {
-    const strokeThreshold = 8 / scale;
-
     for (let i = shapes.length - 1; i >= 0; i--) {
-        const shape = shapes[i];
+        const shape = shapes[i]!;
+        const threshold = Math.max(8 / scale, (shape.strokeWidth ?? 1.5) / 2 + 4 / scale);
+        const filled = isFilledShape(shape);
 
         switch (shape.type) {
-            case "rect":
             case "text": {
                 const { minX, maxX, minY, maxY } = getShapeBounds(shape);
                 if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
+                    return shape;
+                }
+                break;
+            }
+            case "rect": {
+                const { minX, maxX, minY, maxY } = getShapeBounds(shape);
+                const inOuter =
+                    x >= minX - threshold &&
+                    x <= maxX + threshold &&
+                    y >= minY - threshold &&
+                    y <= maxY + threshold;
+                if (!inOuter) break;
+
+                if (filled) return shape;
+
+                // Hollow rect: only hit the border, leave empty interior clickable for marquee
+                const inInner =
+                    x > minX + threshold &&
+                    x < maxX - threshold &&
+                    y > minY + threshold &&
+                    y < maxY - threshold;
+                if (!inInner) {
                     return shape;
                 }
                 break;
@@ -162,10 +261,27 @@ export const getShapeAtPosition = (
 
                 if (radiusX === 0 || radiusY === 0) break;
 
-                const dx = Math.pow((x - centerX) / radiusX, 2);
-                const dy = Math.pow((y - centerY) / radiusY, 2);
+                const outerRx = radiusX + threshold;
+                const outerRy = radiusY + threshold;
+                const inOuter =
+                    Math.pow((x - centerX) / outerRx, 2) +
+                        Math.pow((y - centerY) / outerRy, 2) <=
+                    1;
+                if (!inOuter) break;
 
-                if (dx + dy <= 1) {
+                if (filled) return shape;
+
+                // Hollow ellipse: hit only the ring between inner and outer radii
+                const innerRx = radiusX - threshold;
+                const innerRy = radiusY - threshold;
+                if (innerRx <= 0 || innerRy <= 0) {
+                    return shape;
+                }
+                const inInner =
+                    Math.pow((x - centerX) / innerRx, 2) +
+                        Math.pow((y - centerY) / innerRy, 2) <
+                    1;
+                if (!inInner) {
                     return shape;
                 }
                 break;
@@ -178,7 +294,40 @@ export const getShapeAtPosition = (
 
                 if (radiusX === 0 || radiusY === 0) break;
 
-                if (Math.abs(x - centerX) / radiusX + Math.abs(y - centerY) / radiusY <= 1) {
+                const edges: [number, number, number, number][] = [
+                    [centerX, shape.startY, shape.endX, centerY],
+                    [shape.endX, centerY, centerX, shape.endY],
+                    [centerX, shape.endY, shape.startX, centerY],
+                    [shape.startX, centerY, centerX, shape.startY],
+                ];
+                const onEdge = edges.some(
+                    ([x1, y1, x2, y2]) => distanceToSegment(x, y, x1, y1, x2, y2) <= threshold
+                );
+                if (onEdge) return shape;
+
+                if (
+                    filled &&
+                    Math.abs(x - centerX) / radiusX + Math.abs(y - centerY) / radiusY <= 1
+                ) {
+                    return shape;
+                }
+                break;
+            }
+            case "triangle": {
+                const topX = (shape.startX + shape.endX) / 2;
+                const topY = shape.startY;
+                const brX = shape.endX;
+                const brY = shape.endY;
+                const blX = shape.startX;
+                const blY = shape.endY;
+
+                const onEdge =
+                    distanceToSegment(x, y, topX, topY, brX, brY) <= threshold ||
+                    distanceToSegment(x, y, brX, brY, blX, blY) <= threshold ||
+                    distanceToSegment(x, y, blX, blY, topX, topY) <= threshold;
+                if (onEdge) return shape;
+
+                if (filled && isPointInTriangle(x, y, topX, topY, brX, brY, blX, blY)) {
                     return shape;
                 }
                 break;
@@ -193,7 +342,7 @@ export const getShapeAtPosition = (
                     shape.endX,
                     shape.endY
                 );
-                if (dist <= strokeThreshold) {
+                if (dist <= threshold) {
                     return shape;
                 }
                 break;
@@ -201,17 +350,17 @@ export const getShapeAtPosition = (
             case "freedraw": {
                 const { minX, maxX, minY, maxY } = getShapeBounds(shape);
                 if (
-                    x < minX - strokeThreshold ||
-                    x > maxX + strokeThreshold ||
-                    y < minY - strokeThreshold ||
-                    y > maxY + strokeThreshold
+                    x < minX - threshold ||
+                    x > maxX + threshold ||
+                    y < minY - threshold ||
+                    y > maxY + threshold
                 ) {
                     break;
                 }
 
                 const pts = shape.points;
                 if (pts.length === 1) {
-                    if (Math.hypot(x - pts[0].x, y - pts[0].y) <= strokeThreshold) {
+                    if (Math.hypot(x - pts[0]!.x, y - pts[0]!.y) <= threshold) {
                         return shape;
                     }
                     break;
@@ -221,21 +370,14 @@ export const getShapeAtPosition = (
                     const dist = distanceToSegment(
                         x,
                         y,
-                        pts[j].x,
-                        pts[j].y,
-                        pts[j + 1].x,
-                        pts[j + 1].y
+                        pts[j]!.x,
+                        pts[j]!.y,
+                        pts[j + 1]!.x,
+                        pts[j + 1]!.y
                     );
-                    if (dist <= strokeThreshold) {
+                    if (dist <= threshold) {
                         return shape;
                     }
-                }
-                break;
-            }
-            case "triangle": {
-                const { minX, maxX, minY, maxY } = getShapeBounds(shape);
-                if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
-                    return shape;
                 }
                 break;
             }
